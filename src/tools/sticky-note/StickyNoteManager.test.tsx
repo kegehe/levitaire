@@ -125,6 +125,75 @@ describe("StickyNoteManager", () => {
     consoleSpy.mockRestore();
   });
 
+  it("列表读为空但后端报告只读时，显示原因而不是「还没有便利贴」", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve([]);
+      if (command === "get_sticky_storage_notice")
+        return Promise.resolve({
+          message: "便利贴文件读取失败（被占用），本次运行不会保存任何修改",
+          readonly: true,
+        });
+      if (command === "restore_pinned_notes") return Promise.resolve(0);
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+
+    expect(await screen.findByText("读取便利贴列表失败，内容暂未加载")).toBeTruthy();
+    expect(screen.getByText(/便利贴文件读取失败/)).toBeTruthy();
+    expect(screen.queryByText("还没有便利贴")).toBeNull();
+  });
+
+  // 内容损坏已备份时 store 仍可写入：这是信息提示，不是读取失败。
+  // 当成失败会让空列表卡在错误态、重试永远无效，还藏起「新建第一张」。
+  it("损坏已备份（可写）时只显示信息提示，不进入读取失败态", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve([]);
+      if (command === "get_sticky_storage_notice")
+        return Promise.resolve({
+          message: "便利贴文件内容损坏，已备份为 notes.json.bak，本次从空列表开始",
+          readonly: false,
+        });
+      if (command === "restore_pinned_notes") return Promise.resolve(0);
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+
+    expect(await screen.findByText(/已备份为 notes\.json\.bak/)).toBeTruthy();
+    expect(screen.queryByText("读取便利贴列表失败，内容暂未加载")).toBeNull();
+    // 空状态照常可用：用户能直接新建，而不是被一个假错误挡住
+    expect(screen.getByText("还没有便利贴")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "新建第一张" })).toBeTruthy();
+  });
+
+  // 提示查询瞬时失败 ≠ 问题消失：不能把已知的只读原因清掉，否则界面
+  // 会从「读取失败」退回「还没有便利贴」，正好骗了用户。
+  it("提示查询瞬时失败时保留已知的读取失败状态", async () => {
+    let noticeCalls = 0;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve([]);
+      if (command === "get_sticky_storage_notice") {
+        noticeCalls += 1;
+        return noticeCalls === 1
+          ? Promise.resolve({
+              message: "便利贴文件读取失败（被占用），本次运行不会保存任何修改",
+              readonly: true,
+            })
+          : Promise.reject(new Error("IPC 超时"));
+      }
+      if (command === "restore_pinned_notes") return Promise.resolve(0);
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    expect(await screen.findByText("读取便利贴列表失败，内容暂未加载")).toBeTruthy();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "重试" }));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("读取便利贴列表失败，内容暂未加载")).toBeTruthy();
+    expect(screen.queryByText("还没有便利贴")).toBeNull();
+  });
+
   it("读取失败后点重试：先回到加载态，成功后恢复列表并清掉报错", async () => {
     let attempt = 0;
     // 重试的那次读取挂住不返回，好让「点下去有没有反馈」这一段能被断言到
@@ -187,6 +256,42 @@ describe("StickyNoteManager", () => {
     // 仍有数据时不该退化成整屏失败态
     expect(screen.queryByText("读取便利贴列表失败，内容暂未加载")).toBeNull();
     consoleSpy.mockRestore();
+  });
+
+  // 连续变化时 `sticky-notes-changed` 会触发多次刷新；早发出的请求晚回来
+  // 不能把新列表覆盖成旧值。
+  it("刷新响应乱序时只认最后一次", async () => {
+    const pending: Array<(notes: unknown) => void> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes")
+        return new Promise((resolve) => {
+          pending.push(resolve as (notes: unknown) => void);
+        });
+      if (command === "restore_pinned_notes") return Promise.resolve(0);
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    await act(async () => {
+      emitMockEvent("sticky-notes-changed", null);
+      await Promise.resolve();
+    });
+    expect(pending.length).toBe(2);
+
+    const newer = [{ ...NOTES[0], id: "new", content: "新的内容" }];
+    const older = [{ ...NOTES[0], id: "old", content: "过期的内容" }];
+    await act(async () => {
+      pending[1](newer);
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("新的内容")).toBeTruthy();
+
+    // 旧请求这时才返回：必须被丢弃
+    await act(async () => {
+      pending[0](older);
+      await Promise.resolve();
+    });
+    expect(screen.getByText("新的内容")).toBeTruthy();
+    expect(screen.queryByText("过期的内容")).toBeNull();
   });
 
   it("标题栏新建按钮创建新便签", async () => {

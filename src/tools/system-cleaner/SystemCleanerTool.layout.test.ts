@@ -47,6 +47,9 @@ const source = stripLineComments(
 const css = stripBlockComments(
   readFileSync(join(process.cwd(), "src/tools/system-cleaner/SystemCleanerTool.css"), "utf8"),
 );
+const confirmDialogCss = stripBlockComments(
+  readFileSync(join(process.cwd(), "src/components/ConfirmDialog.css"), "utf8"),
+);
 
 describe("系统清理面板的布局约束", () => {
   it("中段有滚动容器，且它是 flex 里可压缩的那一段", () => {
@@ -79,6 +82,12 @@ describe("系统清理面板的布局约束", () => {
 
   it("标题栏可以拖动窗口（整扇窗都靠它移动）", () => {
     expect(source).toContain("data-tauri-drag-region");
+  });
+
+  it("统一确认弹窗用 fixed 遮罩（滚动位置不影响可见性）", () => {
+    // 这里只钉组件的样式契约；「三个确认弹窗都渲染在 .cleaner-scroll 之外」
+    // 由 SystemCleanerTool.test.tsx 的 jsdom 用例逐条断言（含隔离区的两个）。
+    expect(confirmDialogCss).toMatch(/\.confirm-dialog-veil\s*\{[^}]*position:\s*fixed/);
   });
 
   it("ready 握手双向都在：挂载即广播，收到 request 再广播", () => {

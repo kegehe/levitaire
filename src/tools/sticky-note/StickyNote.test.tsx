@@ -749,7 +749,7 @@ describe("StickyNote", () => {
   });
 
   /**
-   * 落不下来的图片类型（SVG / 未开特性的 webp）**也必须接管**。
+   * 落不下来的图片类型（SVG / 不在便签白名单的 webp）**也必须接管**。
    *
    * 放给浏览器默认行为的话，它会插一张靠 `blob:` / `data:` 的 `<img>` —— 那种图片在正文里
    * 不落任何令牌（`serializeEditorText` 只认 `data-note-img`），用户看着图贴进来了、重新打开

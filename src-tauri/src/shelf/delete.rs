@@ -44,30 +44,53 @@ pub fn validate_owned_delete(files_dir: &Path, item: &ShelfItem) -> Result<(), S
     if !path.exists() {
         return Ok(());
     }
-    let parent = path
-        .parent()
-        .ok_or_else(|| "副本不在暂存目录里，已停止删除".to_string())?;
-    if normalize(parent)? != normalize(files_dir)? {
+    if !is_directly_inside(files_dir, path)? {
         return Err("副本不在暂存目录里，已停止删除".to_string());
     }
     Ok(())
 }
 
-/// 只删除 `files_dir` 正下方的那一个文件。文件已经不在时视为成功，清单仍可去掉这一项。
-pub fn delete_owned_file(files_dir: &Path, item: &ShelfItem) -> Result<(), String> {
+/// `path` 的规范化父目录是否就是 `files_dir`，不做重解析点检查。
+///
+/// 迁移/换用户目录后，清单里的 owned 路径可能仍指向旧位置且文件还在。这类副本
+/// 不在我们的目录里，不能删，但清单行要允许移除（见 `ShelfStore::remove_inner`）。
+fn is_directly_inside(files_dir: &Path, path: &Path) -> Result<bool, String> {
+    let Some(parent) = path.parent() else {
+        return Ok(false);
+    };
+    let parent = normalize(parent)?;
+    let dir = normalize(files_dir)?;
+    // 末尾分隔符不影响归属判断：`files\` 与 `files` 是同一个目录。
+    Ok(parent.trim_end_matches('\\') == dir.trim_end_matches('\\'))
+}
+
+/// `path` 是否落在 `files_dir` 之内（含目录本身），只看规范化路径。
+pub(super) fn is_under(files_dir: &Path, path: &Path) -> Result<bool, String> {
+    let dir = normalize(files_dir)?;
+    let dir = dir.trim_end_matches('\\');
+    if dir.is_empty() {
+        return Ok(false);
+    }
+    let target = normalize(path)?;
+    Ok(target.trim_end_matches('\\') == dir || target.starts_with(&format!("{dir}\\")))
+}
+
+/// 只删除 `files_dir` 正下方的那一个文件。返回是否真的删掉了文件：
+/// 文件本来就不在时视为成功，清单仍可去掉这一项。
+pub fn delete_owned_file(files_dir: &Path, item: &ShelfItem) -> Result<bool, String> {
     validate_owned_delete(files_dir, item)?;
     let path = Path::new(&item.path);
     if !path.exists() {
-        return Ok(());
+        return Ok(false);
     }
     match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(format!("删除副本失败：{error}")),
     }
 }
 
-fn is_reparse(path: &Path) -> Result<bool, String> {
+pub(super) fn is_reparse(path: &Path) -> Result<bool, String> {
     let wide = wide(path);
     let attrs = unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) };
     if attrs == INVALID_FILE_ATTRIBUTES {
@@ -95,7 +118,10 @@ fn normalize(path: &Path) -> Result<String, String> {
             return Err("无法确认副本位置".to_string());
         }
     }
-    let end = buffer.iter().position(|unit| *unit == 0).unwrap_or(buffer.len());
+    let end = buffer
+        .iter()
+        .position(|unit| *unit == 0)
+        .unwrap_or(buffer.len());
     let text = String::from_utf16_lossy(&buffer[..end]);
     Ok(super::add::strip_extended_prefix(&text).to_lowercase())
 }

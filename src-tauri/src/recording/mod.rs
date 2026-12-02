@@ -8,7 +8,7 @@ pub mod video_encoder;
 pub mod window_detect;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -84,6 +84,218 @@ pub struct RecordResult {
     pub width: u32,
     pub height: u32,
     pub mode: RecordMode,
+}
+
+// ─── 临时文件 ────────────────────────────────────────────────────
+
+/// 录屏临时根目录：`%TEMP%\levitaire-recording`。
+///
+/// 每次进程启动在它下面建一个 `session-<pid>-<时间戳>` 子目录，视频成片写在会话
+/// 目录里，保存时再复制到用户选择的位置（避免大体积 MP4 走 IPC/base64）。
+/// 结果被丢弃（关闭预览、重新录制）时由 `RecordingState::clear_result` 删除；
+/// 「保存后直接退出」「预览未关就退出」和崩溃留下的文件由启动/退出清理负责。
+pub fn temp_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("levitaire-recording")
+}
+
+/// 会话锁文件名。会话目录里持有它（独占）表示该实例仍在运行。
+const SESSION_LOCK_FILE: &str = ".session.lock";
+
+/// 当前进程的会话目录，首次调用时确定，之后不变。
+///
+/// 每个进程独立目录：即使单实例插件漏判导致两个实例并存，清理也只按会话隔离，
+/// 不会删掉另一个实例正在预览的成片。
+pub fn session_dir() -> &'static std::path::Path {
+    static SESSION_DIR: OnceLock<std::path::PathBuf> = OnceLock::new();
+    SESSION_DIR.get_or_init(|| {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        temp_dir().join(format!("session-{}-{}", std::process::id(), stamp))
+    })
+}
+
+/// 当前进程持有的会话锁。持锁期间其它实例的启动清理会跳过本会话目录。
+static SESSION_LOCK: Mutex<Option<std::fs::File>> = Mutex::new(None);
+
+/// 应用启动时调用：建立会话目录与锁，并清理已结束会话留下的临时文件。
+pub fn init_temp_session() {
+    let dir = session_dir();
+    let _ = std::fs::create_dir_all(dir);
+    let lock = open_session_lock(&dir.join(SESSION_LOCK_FILE));
+    if lock.is_none() {
+        // 锁建不出来时本会话目录没有「存活」标记，其它实例的清理可能误删它。
+        crate::utils::logger::log(
+            "recording",
+            "无法创建录屏会话锁，本会话的临时文件可能被其它实例清理",
+        );
+    }
+    if let Ok(mut guard) = SESSION_LOCK.lock() {
+        *guard = lock;
+    }
+    if !cleanup_other_sessions() {
+        crate::utils::logger::log("recording", "部分录屏临时文件清理未完成，下次启动会重试");
+    }
+}
+
+/// 应用退出时调用：清理本会话的临时文件。
+pub fn cleanup_temp_files() {
+    // 先释放锁再删目录：持锁时其它实例会把本目录判定为「仍在运行」而跳过。
+    if let Ok(mut guard) = SESSION_LOCK.lock() {
+        guard.take();
+    }
+    if !remove_session_dir(session_dir()) {
+        crate::utils::logger::log(
+            "recording",
+            "录屏临时文件清理未完成（可能被占用），下次启动时会重试",
+        );
+    }
+    // 目录空了就一并删掉；还有其它会话目录时 remove_dir 会自然失败。
+    // 根目录是链接时不动它（与清理时「不碰重解析点」的规则保持一致）。
+    if let Ok(meta) = std::fs::symlink_metadata(temp_dir()) {
+        if !is_reparse_point(&meta) {
+            let _ = std::fs::remove_dir(temp_dir());
+        }
+    }
+}
+
+fn cleanup_other_sessions() -> bool {
+    cleanup_sessions_under(&temp_dir(), session_dir())
+}
+
+/// 删除 `base` 下不属于 `own`、且没有存活会话持锁的内容。
+fn cleanup_sessions_under(base: &std::path::Path, own: &std::path::Path) -> bool {
+    // 根目录本身是链接时 `read_dir` 会跟过去 —— 那时删除的是链接指向的真实目录内容。
+    match std::fs::symlink_metadata(base) {
+        Ok(meta) if is_reparse_point(&meta) => return false,
+        Ok(_) => {}
+        // 目录不存在：没有可清理的东西。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        // 读不出属性（权限等）不能当成已清理。
+        Err(_) => return false,
+    }
+    let entries = match std::fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+    };
+    let mut all_removed = true;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            // 枚举本身失败（句柄/权限）：不能当作已清理。
+            Err(_) => {
+                all_removed = false;
+                continue;
+            }
+        };
+        let path = entry.path();
+        if path.as_path() == own {
+            continue;
+        }
+        let removed = match std::fs::symlink_metadata(&path) {
+            // 链接/联接点：只删链接本身，绝不跟进去删目标内容。目录链接在 Windows
+            // 上必须用 `remove_dir`（`remove_file` 删不掉目录链接）。
+            Ok(meta) if is_reparse_point(&meta) => {
+                is_gone(std::fs::remove_file(&path)) || is_gone(std::fs::remove_dir(&path))
+            }
+            Ok(meta) if meta.is_dir() => {
+                // 会话目录：锁被占用说明该实例仍在运行，跳过。
+                if session_lock_is_held(&path.join(SESSION_LOCK_FILE)) {
+                    continue;
+                }
+                is_gone(std::fs::remove_dir_all(&path))
+            }
+            // 旧版本直接放在根目录里的散落文件
+            Ok(_) => is_gone(std::fs::remove_file(&path)),
+            // 列举之后被别处删掉（杀毒/清理工具）不算失败。
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        all_removed &= removed;
+    }
+    all_removed
+}
+
+fn remove_session_dir(dir: &std::path::Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) if is_reparse_point(&meta) => false,
+        Ok(meta) if meta.is_dir() => is_gone(std::fs::remove_dir_all(dir)),
+        Ok(_) => is_gone(std::fs::remove_file(dir)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => false,
+    }
+}
+
+/// 打开并独占持有会话锁；失败返回 `None`。
+#[cfg(windows)]
+fn open_session_lock(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    // share_mode(0)：不共享，另一个实例尝试打开时会得到共享冲突。
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .share_mode(0)
+        .open(path)
+        .ok()
+}
+
+#[cfg(not(windows))]
+fn open_session_lock(path: &std::path::Path) -> Option<std::fs::File> {
+    std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()
+}
+
+/// 会话锁是否被其它进程持有。
+#[cfg(windows)]
+fn session_lock_is_held(lock_path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .share_mode(0)
+        .open(lock_path)
+    {
+        // 能独占打开 → 没有进程持锁。
+        Ok(_) => false,
+        // 没有锁文件（会话在创建锁之前就结束了）→ 当作已结束。
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+        // 共享冲突/权限问题：保守地当作仍在运行，不删。
+        Err(_) => true,
+    }
+}
+
+#[cfg(not(windows))]
+fn session_lock_is_held(_lock_path: &std::path::Path) -> bool {
+    false
+}
+
+/// 删除结果按「路径已不存在」计成功（并发删除不应让本次清理报告失败）。
+fn is_gone(result: std::io::Result<()>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
+fn is_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTypeExt;
+        let file_type = meta.file_type();
+        file_type.is_symlink() || file_type.is_symlink_dir()
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 // ─── overlay 窗口截屏辅助 ─────────────────────────────────────────
@@ -712,10 +924,10 @@ fn video_recording_loop(app: tauri::AppHandle, gen: u64) {
         ),
     );
 
-    // 临时输出文件
-    let temp_dir = std::env::temp_dir().join("levitaire-recording");
-    let _ = std::fs::create_dir_all(&temp_dir);
-    let output_path = temp_dir.join(format!("recording_{}.mp4", gen));
+    // 临时输出文件：写进本会话目录，清理时只会动已结束的会话
+    let output_dir = session_dir().to_path_buf();
+    let _ = std::fs::create_dir_all(&output_dir);
+    let output_path = output_dir.join(format!("recording_{}.mp4", gen));
 
     crate::utils::logger::log(
         "recording",
@@ -954,6 +1166,144 @@ mod tests {
         assert_eq!(max_frames_for(5, 60), 300);
         // 至少 10 帧兜底
         assert_eq!(max_frames_for(1, 1), 10);
+    }
+
+    fn scratch(prefix: &str) -> std::path::PathBuf {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        std::env::temp_dir().join(format!("{prefix}-{}-{stamp}", std::process::id()))
+    }
+
+    /// 创建 junction；环境不支持（ReFS/网络盘/权限）时返回 `false`，由调用方跳过。
+    #[cfg(windows)]
+    fn create_junction(link: &std::path::Path, target: &std::path::Path) -> bool {
+        use std::os::windows::process::CommandExt;
+
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.arg("/c").raw_arg(format!(
+            "mklink /J \"{}\" \"{}\"",
+            link.display(),
+            target.display()
+        ));
+        cmd.status().map(|status| status.success()).unwrap_or(false)
+    }
+
+    /// 建立并持有会话锁；返回的 `File` 需保持存活（drop 即释放）。
+    #[cfg(windows)]
+    fn hold_session_lock(dir: &std::path::Path) -> std::fs::File {
+        std::fs::create_dir_all(dir).unwrap();
+        open_session_lock(&dir.join(SESSION_LOCK_FILE)).expect("应能建立会话锁")
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_sessions_removes_dead_and_legacy_but_keeps_live_and_own() {
+        let root = scratch("levitaire-recording-sessions");
+        let base = root.join("base");
+        let own = base.join("session-own");
+        let live = base.join("session-live");
+        let dead = base.join("session-dead");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&dead).unwrap();
+        std::fs::write(dead.join(SESSION_LOCK_FILE), b"").unwrap();
+        std::fs::write(dead.join("recording_1.mp4"), b"x").unwrap();
+        let live_lock = hold_session_lock(&live);
+        std::fs::write(live.join("recording_7.mp4"), b"y").unwrap();
+        // 旧版本直接放在根目录的散落文件，以及会话目录消失后遗留的锁文件
+        std::fs::write(base.join("recording_3.mp4"), b"z").unwrap();
+        std::fs::write(base.join(SESSION_LOCK_FILE), b"").unwrap();
+
+        assert!(cleanup_sessions_under(&base, &own));
+        assert!(own.exists(), "自己的会话目录不能删");
+        assert!(live.join("recording_7.mp4").exists(), "存活会话不能删");
+        assert!(!dead.exists(), "已结束会话应删除");
+        assert!(!base.join("recording_3.mp4").exists(), "旧版散落文件应删除");
+        assert!(!base.join(SESSION_LOCK_FILE).exists(), "孤立锁文件应删除");
+
+        drop(live_lock);
+        assert!(cleanup_sessions_under(&base, &own));
+        assert!(!live.exists(), "锁释放后会话目录应删除");
+        // 目录不存在视为「没有可清理的东西」
+        assert!(cleanup_sessions_under(&root.join("missing"), &own));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn session_lock_reports_owner_until_released() {
+        let root = scratch("levitaire-recording-lock");
+        std::fs::create_dir_all(&root).unwrap();
+        let lock_path = root.join(SESSION_LOCK_FILE);
+        let held = open_session_lock(&lock_path).unwrap();
+        assert!(session_lock_is_held(&lock_path), "被占用时应视为存活");
+        drop(held);
+        assert!(!session_lock_is_held(&lock_path), "释放后应视为已结束");
+        assert!(
+            !session_lock_is_held(&root.join("missing.lock")),
+            "锁文件不存在时应视为已结束"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 临时目录里的联接点只能删链接本身，不能跟着删它指向的内容。
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_sessions_does_not_follow_reparse_points() {
+        let root = scratch("levitaire-recording-junction");
+        let base = root.join("base");
+        let target = root.join("target");
+        let own = base.join("session-own");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep").unwrap();
+        let link = base.join("link");
+        if !create_junction(&link, &target) {
+            eprintln!("跳过：当前环境无法创建 junction");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        assert!(cleanup_sessions_under(&base, &own));
+        assert!(!link.exists(), "链接本身应被删除");
+        assert_eq!(
+            std::fs::read(target.join("keep.txt")).unwrap(),
+            b"keep",
+            "链接指向的内容不能删"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 根目录本身是链接时直接放弃清理（否则 `read_dir` 会跟进去删目标内容）。
+    #[cfg(windows)]
+    #[test]
+    fn cleanup_sessions_refuses_linked_root() {
+        let root = scratch("levitaire-recording-junction-root");
+        let target = root.join("target");
+        let link = root.join("link");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep.txt"), b"keep").unwrap();
+        if !create_junction(&link, &target) {
+            eprintln!("跳过：当前环境无法创建 junction");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        assert!(
+            !cleanup_sessions_under(&link, &link.join("session-own")),
+            "根目录是链接时必须放弃清理"
+        );
+        assert_eq!(
+            std::fs::read(target.join("keep.txt")).unwrap(),
+            b"keep",
+            "链接指向的内容不能删"
+        );
+
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

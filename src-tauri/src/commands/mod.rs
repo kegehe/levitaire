@@ -202,13 +202,13 @@ mod quick_input;
 mod recording;
 mod screenshot;
 mod session;
+mod shelf;
 mod sketch;
 mod sticky;
 mod text;
 mod timer;
 mod todo;
 mod tools;
-mod shelf;
 mod window;
 
 pub use ai::*;
@@ -857,7 +857,7 @@ fn validate_url_scheme(url: &str) -> Result<String, String> {
 
 /// 为日志生成脱敏 URL：仅保留 scheme 与 host，丢弃路径与查询串。
 /// 避免把用户的搜索词、URL 中的 token 等敏感信息写进本地日志。
-fn redact_url_for_log(url: &str) -> String {
+pub(crate) fn redact_url_for_log(url: &str) -> String {
     let trimmed = url.trim_start_matches(|c: char| c.is_whitespace() || c.is_control());
     let Some((scheme, rest)) = trimmed.split_once("://") else {
         return "<redacted>".to_string();
@@ -1890,6 +1890,26 @@ fn set_recording_capture_protection(app: &tauri::AppHandle) {
     apply_recording_capture_protection(recording_window_handles(app));
 }
 
+/// 录屏临时目录（含各会话子目录）会在启动/退出时被清理，不能作为保存目标。
+fn ensure_outside_recording_temp(target: &std::path::Path) -> Result<(), String> {
+    let temp = match crate::recording::temp_dir().canonicalize() {
+        Ok(temp) => temp,
+        // 临时目录不存在 ⇒ 保存目标不可能落在里面。
+        Err(_) => return Ok(()),
+    };
+    if is_inside_dir(target, &temp) {
+        return Err("不能保存到录屏临时目录（该目录会在退出时被清理），请选择其它位置".to_string());
+    }
+    Ok(())
+}
+
+fn is_inside_dir(target: &std::path::Path, dir: &std::path::Path) -> bool {
+    match target.parent().map(|parent| parent.canonicalize()) {
+        Some(Ok(parent)) => parent.starts_with(dir),
+        _ => false,
+    }
+}
+
 /// 弹出文件保存对话框保存 GIF
 async fn save_gif_with_dialog(
     app: &tauri::AppHandle,
@@ -1909,6 +1929,7 @@ async fn save_gif_with_dialog(
     let bytes = bytes.to_vec();
     let result = tokio::task::spawn_blocking(move || match dialog.save_file() {
         Some(path) => {
+            ensure_outside_recording_temp(&path)?;
             std::fs::write(&path, &bytes).map_err(|e| format!("写入文件失败: {}", e))?;
             Ok(true)
         }
@@ -1936,6 +1957,7 @@ async fn save_video_file_with_dialog(
     let source = source.to_path_buf();
     let result = tokio::task::spawn_blocking(move || match dialog.save_file() {
         Some(path) => {
+            ensure_outside_recording_temp(&path)?;
             std::fs::copy(&source, &path).map_err(|e| format!("写入文件失败: {}", e))?;
             Ok(true)
         }
@@ -2055,6 +2077,35 @@ fn sync_quick_input_sound(config: &ConfigManager) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn save_target_inside_recording_temp_is_detected() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default();
+        let root = std::env::temp_dir().join(format!(
+            "levitaire-save-guard-{}-{}",
+            std::process::id(),
+            stamp
+        ));
+        let base = root.join("base");
+        let inner = base.join("session-1");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        // 生产路径两侧都已 canonicalize（Windows 会带 `\\?\` 前缀），这里保持一致
+        let base = base.canonicalize().unwrap();
+
+        // 临时目录本身与它的会话子目录都要拒绝
+        assert!(is_inside_dir(&base.join("a.mp4"), &base));
+        assert!(is_inside_dir(&inner.join("a.mp4"), &base));
+        // 外部目录放行；父目录无法解析时放行（由写入阶段报错）
+        assert!(!is_inside_dir(&outside.join("a.mp4"), &base));
+        assert!(!is_inside_dir(&root.join("missing").join("a.mp4"), &base));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// 工具级开关的契约：`set_<tool>_enabled(false)` 必须收起自己的窗口。
     ///
@@ -2426,6 +2477,11 @@ mod tests {
         );
         assert_eq!(
             redact_url_for_log("https://user@example.com/path"),
+            "https://example.com"
+        );
+        // AI Base URL 的典型形态：userinfo + 查询串中的凭据都必须被丢弃
+        assert_eq!(
+            redact_url_for_log("https://user:secret@example.com/v1?key=abc"),
             "https://example.com"
         );
     }

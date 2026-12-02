@@ -43,6 +43,15 @@ interface StickyNote {
   updatedAt: string;
 }
 
+/**
+ * 后端启动提示。`readonly` 决定它是不是「读取失败」：
+ * 内容损坏已备份（可继续写入）只是信息，不能把管理窗卡进错误态。
+ */
+interface StickyStorageNotice {
+  message: string;
+  readonly: boolean;
+}
+
 function formatTime(iso?: string): string {
   if (!iso) return "";
   const date = new Date(iso);
@@ -63,6 +72,12 @@ function StickyNoteManager() {
   // 读取失败的原因。**非空时 `notes` 不是"没有便签"的意思**，界面必须说"读取失败"：
   // 照旧走空状态会显示成「还没有便利贴」，用户会以为便签被清空了（磁盘上其实还在）。
   const [loadError, setLoadError] = useState<string | null>(null);
+  // 非致命提示（如文件损坏已备份、本次从空列表开始）。store 仍可写入，
+  // 不能沿用 loadError —— 那会把可正常使用的状态显示成读取失败，重试也永远不会好。
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
+  // 列表刷新的请求序号：`sticky-notes-changed` 事件可能连发，早发出的请求
+  // 晚回来会把新列表覆盖成旧值。只让最后一次落地。
+  const refreshSeqRef = useRef(0);
   // 删除二次确认：记录当前待确认删除的便利贴 id，3 秒内再次点击才真正删除
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const confirmTimerRef = useRef<number | null>(null);
@@ -164,17 +179,34 @@ function StickyNoteManager() {
   };
 
   const refresh = useCallback(async () => {
+    const seq = ++refreshSeqRef.current;
     try {
-      const list = await invoke<StickyNote[]>("get_sticky_notes");
+      // 启动提示与列表一起取：读取失败时 store 只返回空列表，不能让它显示成
+      // 「还没有便利贴」——那会让用户以为数据被清空了。
+      const [list, noticeResult] = await Promise.all([
+        invoke<StickyNote[]>("get_sticky_notes"),
+        invoke<StickyStorageNotice | null>("get_sticky_storage_notice")
+          .then((notice) => ({ ok: true as const, notice }))
+          .catch(() => ({ ok: false as const })),
+      ]);
+      // 有更新的刷新在跑：这次的结果已经过时，不能覆盖它。
+      if (seq !== refreshSeqRef.current) return;
       setNotes(list);
-      setLoadError(null);
+      // ★ 提示查询失败时**保留上一轮状态**：瞬时失败不能把已知的只读原因抹掉，
+      //   否则界面会从「读取失败」退回「还没有便利贴」，正好骗了用户。
+      if (noticeResult.ok) {
+        const notice = noticeResult.notice;
+        // 只有只读才是「读取失败」；损坏已备份这类提示走普通信息条，不能挡住空状态。
+        setLoadError(notice?.readonly ? notice.message : null);
+        setStorageNotice(!notice?.readonly && notice?.message ? notice.message : null);
+      }
     } catch (err) {
       // 失败不能只留一行控制台日志：列表保持上一轮内容（可能为空），由 loadError
       // 决定界面说"读取失败"还是"还没有便利贴"。
       console.error("读取便利贴列表失败:", err);
-      setLoadError(String(err));
+      if (seq === refreshSeqRef.current) setLoadError(String(err));
     } finally {
-      setLoading(false);
+      if (seq === refreshSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -306,6 +338,14 @@ function StickyNoteManager() {
         {!loading && loadError && notes.length > 0 && (
           <div className="snm-error-note" role="alert">
             列表刷新失败，下面显示的内容可能已经过时：{loadError}
+          </div>
+        )}
+
+        {/* 非致命提示（内容损坏已备份等）：store 仍可写入，这里只告知、不挡空状态；
+            也不套错误样式 —— 用户不需要为一个已经处理好的问题“重试”。 */}
+        {!loading && storageNotice && (
+          <div className="snm-notice-note" role="status" title={storageNotice}>
+            {storageNotice}
           </div>
         )}
 

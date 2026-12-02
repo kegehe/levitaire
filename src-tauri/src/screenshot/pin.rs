@@ -7,10 +7,10 @@
 //! 交互：左键拖动、双击关闭、滚轮缩放（以左上角为心）、Ctrl+滚轮调透明度、
 //! 右键菜单（旋转、翻转、镜像副本、复制、保存、关闭）、Esc 关闭。
 
+use image::ImageEncoder;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
-use image::ImageEncoder;
 use tauri::{Emitter, Manager};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{

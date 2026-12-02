@@ -54,6 +54,8 @@ const REORDER_SCROLL_MIN_SPEED = 260;
 const REORDER_SCROLL_MAX_SPEED = 1160;
 /* .file-shelf 自身的上下边框（border-box：内容区 = 面板高 - 2px），不算会被裁掉页脚 */
 const SHELF_BORDER = 2;
+/* 底部提示（拒绝原因、失败原因）只停留两秒，不停留到下次打开窗口 */
+const MESSAGE_DURATION = 2000;
 
 function panelHeight(collapsed: boolean, count: number, extraLines: number): number {
   if (collapsed) return 36;
@@ -238,7 +240,27 @@ function FileShelf() {
   const [items, setItems] = useState<ShelfItem[]>([]);
   const [collapsed, setCollapsed] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
-  const [message, setMessage] = useState<string | null>(null);
+  const [message, setMessageState] = useState<string | null>(null);
+  const messageTimer = useRef<number | null>(null);
+  // 同一句提示连续出现两次也要重新计时，所以不能只依赖 effect 的依赖变化。
+  const showMessage = useCallback((text: string | null) => {
+    if (messageTimer.current !== null) {
+      window.clearTimeout(messageTimer.current);
+      messageTimer.current = null;
+    }
+    setMessageState(text);
+    if (text === null) return;
+    messageTimer.current = window.setTimeout(() => {
+      messageTimer.current = null;
+      setMessageState(null);
+    }, MESSAGE_DURATION);
+  }, []);
+  useEffect(
+    () => () => {
+      if (messageTimer.current !== null) window.clearTimeout(messageTimer.current);
+    },
+    [],
+  );
   const [selected, setSelected] = useState<string[]>([]);
   // 「清空」的确认弹窗（替代原生 window.confirm）。ref 给 Ctrl+V 处理器做守卫用。
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
@@ -395,17 +417,22 @@ function FileShelf() {
     });
   }, []);
 
-  const applyResults = useCallback(async (results: AddResult[]) => {
-    const rejected = results.find((result) => result.status === "rejected" && result.message);
-    const added = results.some((result) => result.status === "added" || result.status === "topped");
-    if (rejected?.message) setMessage(rejected.message);
-    else if (added) setMessage(null);
-    // 先把收起状态写上再刷新。两条异步叠在一起时，刷新会把刚展开的窗口又收起来。
-    if ((added || rejected) && collapsedRef.current) {
-      setCollapsed(false);
-      await invoke("shelf_set_collapsed", { collapsed: false });
-    }
-  }, []);
+  const applyResults = useCallback(
+    async (results: AddResult[]) => {
+      const rejected = results.find((result) => result.status === "rejected" && result.message);
+      const added = results.some(
+        (result) => result.status === "added" || result.status === "topped",
+      );
+      if (rejected?.message) showMessage(rejected.message);
+      else if (added) showMessage(null);
+      // 先把收起状态写上再刷新。两条异步叠在一起时，刷新会把刚展开的窗口又收起来。
+      if ((added || rejected) && collapsedRef.current) {
+        setCollapsed(false);
+        await invoke("shelf_set_collapsed", { collapsed: false });
+      }
+    },
+    [showMessage],
+  );
 
   useEffect(() => {
     document.body.classList.add("file-shelf-window");
@@ -485,7 +512,7 @@ function FileShelf() {
             await applyResults(results);
             await refresh();
           } catch (error: unknown) {
-            setMessage(typeof error === "string" ? error : "剪贴板里没有文件或图片");
+            showMessage(typeof error === "string" ? error : "剪贴板里没有文件或图片");
           }
         });
       }
@@ -495,15 +522,32 @@ function FileShelf() {
   }, [applyResults, refresh, runExclusive]);
 
   const beginDrag = (id: string) => {
-    const ids = selected.includes(id) ? selected : [id];
-    void invoke("shelf_begin_drag", { ids }).catch((error: unknown) => {
-      setMessage(typeof error === "string" ? error : "拖出失败");
+    const byId = new Map(itemsRef.current.map((item) => [item.id, item]));
+    const wanted = selected.includes(id) ? selected : [id];
+    // 失效条目不参与拖出：先从选择里筛掉，免得占 20 条的名额、也免得后端白检查路径。
+    const ids = wanted.filter((candidate) => {
+      const item = byId.get(candidate);
+      return item !== undefined && !item.missing;
     });
+    if (ids.length === 0) {
+      const item = byId.get(id);
+      showMessage(item ? `「${item.name}」找不到了` : "没有可拖出的文件");
+      return;
+    }
+    void invoke("shelf_begin_drag", { ids })
+      .catch((error: unknown) => {
+        showMessage(typeof error === "string" ? error : "拖出失败");
+      })
+      .finally(() => {
+        // 拖出期间可能有条目失效（后端会跳过它们）。拖完刷新一次，让 missing 标记跟上：
+        // 失效条目显形后，下次拖出会被上面的过滤排除，而不是继续挡着整批文件。
+        runExclusive(refresh);
+      });
   };
 
   const openItem = (id: string) => {
     void invoke("shelf_open", { id }).catch((error: unknown) => {
-      setMessage(typeof error === "string" ? error : "打不开这个文件");
+      showMessage(typeof error === "string" ? error : "打不开这个文件");
     });
   };
 
@@ -579,7 +623,7 @@ function FileShelf() {
         try {
           await invoke("shelf_reorder", { ids });
         } catch (error: unknown) {
-          setMessage(typeof error === "string" ? error : "调整顺序失败");
+          showMessage(typeof error === "string" ? error : "调整顺序失败");
           await refresh();
         }
       });
@@ -682,7 +726,7 @@ function FileShelf() {
       try {
         await invoke("shelf_remove", { ids: [id] });
       } catch (error: unknown) {
-        setMessage(typeof error === "string" ? error : "删除失败");
+        showMessage(typeof error === "string" ? error : "删除失败");
       }
       await refresh();
     });
@@ -694,7 +738,7 @@ function FileShelf() {
       try {
         await invoke("shelf_clear");
       } catch (error: unknown) {
-        setMessage(typeof error === "string" ? error : "清空失败");
+        showMessage(typeof error === "string" ? error : "清空失败");
       }
       await refresh();
     });
@@ -745,7 +789,11 @@ function FileShelf() {
       </header>
       {!collapsed && (
         <>
-          {notice && <p className="file-shelf-notice">{notice}</p>}
+          {notice && (
+            <p className="file-shelf-notice" title={notice}>
+              {notice}
+            </p>
+          )}
           {items.length === 0 ? (
             <div className="file-shelf-empty">
               <span className="file-shelf-empty-plus">
@@ -854,7 +902,7 @@ function FileShelf() {
                         aria-label="在资源管理器中显示"
                         onClick={() =>
                           void invoke("shelf_reveal", { id: item.id }).catch((error: unknown) =>
-                            setMessage(typeof error === "string" ? error : "找不到了"),
+                            showMessage(typeof error === "string" ? error : "找不到了"),
                           )
                         }
                       >
@@ -885,7 +933,11 @@ function FileShelf() {
               清空
             </button>
           </footer>
-          {message && <p className="file-shelf-message">{message}</p>}
+          {message && (
+            <p className="file-shelf-message" title={message}>
+              {message}
+            </p>
+          )}
         </>
       )}
       {dropTarget && (

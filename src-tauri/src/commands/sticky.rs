@@ -56,6 +56,26 @@ pub fn get_sticky_notes(
     store.list()
 }
 
+/// 启动时的存储提示。`readonly` 区分两件事，管理窗必须分开处理：
+/// - `true`：读取失败、本次运行**不能保存** → 显示「读取失败」，而不是「还没有便利贴」；
+/// - `false`：只是提示（如内容损坏已备份、本次从空列表开始）→ 正常显示列表/空状态，
+///   提示作为普通信息展示；当成错误会让用户以为数据没读出来，且重试永远无效。
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StickyStorageNotice {
+    pub message: String,
+    pub readonly: bool,
+}
+
+#[tauri::command]
+pub fn get_sticky_storage_notice(
+    store: State<'_, crate::sticky_note::NoteStore>,
+) -> Option<StickyStorageNotice> {
+    store
+        .load_issue()
+        .map(|(message, readonly)| StickyStorageNotice { message, readonly })
+}
+
 #[tauri::command]
 pub fn get_sticky_note(
     id: String,

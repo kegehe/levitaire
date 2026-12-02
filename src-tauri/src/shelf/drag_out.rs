@@ -2,14 +2,13 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use windows::core::{BOOL, HRESULT};
-use windows_core::implement;
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS,
     DV_E_FORMATETC, E_INVALIDARG, E_NOTIMPL, OLE_E_ADVISENOTSUPPORTED, S_FALSE, S_OK,
 };
 use windows::Win32::System::Com::{
-    IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl,
-    IEnumSTATDATA, FORMATETC, DATADIR_GET, DVASPECT_CONTENT, STGMEDIUM, TYMED_HGLOBAL,
+    IAdviseSink, IDataObject, IDataObject_Impl, IEnumFORMATETC, IEnumFORMATETC_Impl, IEnumSTATDATA,
+    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, STGMEDIUM, TYMED_HGLOBAL,
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
@@ -18,6 +17,7 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MK_LBUTTON;
 use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows_core::implement;
 
 use super::add::strip_extended_prefix;
 use super::ShelfStore;
@@ -65,7 +65,11 @@ impl Drop for DragFlagGuard<'_> {
 struct ShelfDropSource;
 
 impl IDropSource_Impl for ShelfDropSource_Impl {
-    fn QueryContinueDrag(&self, fescapepressed: BOOL, grfkeystate: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> HRESULT {
+    fn QueryContinueDrag(
+        &self,
+        fescapepressed: BOOL,
+        grfkeystate: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS,
+    ) -> HRESULT {
         if fescapepressed.as_bool() {
             return DRAGDROP_S_CANCEL;
         }
@@ -154,7 +158,12 @@ impl IDataObject_Impl for ShelfDataObject_Impl {
         DATA_S_SAMEFORMATETC
     }
 
-    fn SetData(&self, _: *const FORMATETC, _: *const STGMEDIUM, _: BOOL) -> windows::core::Result<()> {
+    fn SetData(
+        &self,
+        _: *const FORMATETC,
+        _: *const STGMEDIUM,
+        _: BOOL,
+    ) -> windows::core::Result<()> {
         Err(E_NOTIMPL.into())
     }
 
@@ -163,13 +172,22 @@ impl IDataObject_Impl for ShelfDataObject_Impl {
             return Err(E_NOTIMPL.into());
         }
         Ok(ShelfFormatEnum {
-            formats: self.formats().into_iter().map(|format| format.cfFormat).collect(),
+            formats: self
+                .formats()
+                .into_iter()
+                .map(|format| format.cfFormat)
+                .collect(),
             index: AtomicU32::new(0),
         }
         .into())
     }
 
-    fn DAdvise(&self, _: *const FORMATETC, _: u32, _: windows::core::Ref<'_, IAdviseSink>) -> windows::core::Result<u32> {
+    fn DAdvise(
+        &self,
+        _: *const FORMATETC,
+        _: u32,
+        _: windows::core::Ref<'_, IAdviseSink>,
+    ) -> windows::core::Result<u32> {
         Err(OLE_E_ADVISENOTSUPPORTED.into())
     }
 
@@ -197,7 +215,8 @@ impl IEnumFORMATETC_Impl for ShelfFormatEnum_Impl {
         while fetched < celt {
             let index = self.index.fetch_add(1, Ordering::SeqCst) as usize;
             if index >= self.formats.len() {
-                self.index.store(self.formats.len() as u32, Ordering::SeqCst);
+                self.index
+                    .store(self.formats.len() as u32, Ordering::SeqCst);
                 break;
             }
             unsafe {
@@ -208,13 +227,18 @@ impl IEnumFORMATETC_Impl for ShelfFormatEnum_Impl {
         if !pceltfetched.is_null() {
             unsafe { *pceltfetched = fetched };
         }
-        if fetched == celt { S_OK } else { S_FALSE }
+        if fetched == celt {
+            S_OK
+        } else {
+            S_FALSE
+        }
     }
 
     fn Skip(&self, celt: u32) -> windows::core::Result<()> {
         let next = self.index.load(Ordering::SeqCst).saturating_add(celt);
         if next > self.formats.len() as u32 {
-            self.index.store(self.formats.len() as u32, Ordering::SeqCst);
+            self.index
+                .store(self.formats.len() as u32, Ordering::SeqCst);
             return Err(S_FALSE.into());
         }
         self.index.store(next, Ordering::SeqCst);

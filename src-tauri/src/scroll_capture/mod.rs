@@ -831,7 +831,11 @@ fn sample_frame(frame: &[u8], width: u32, height: u32) -> SampledFrame {
     let mut luma = Vec::with_capacity(height as usize * xs.len());
     let mut texture = Vec::with_capacity(height as usize);
     if row_bytes == 0 {
-        return SampledFrame { cols: xs.len(), luma, texture };
+        return SampledFrame {
+            cols: xs.len(),
+            luma,
+            texture,
+        };
     }
     for row in frame.chunks_exact(row_bytes) {
         let start = luma.len();
@@ -851,7 +855,11 @@ fn sample_frame(frame: &[u8], width: u32, height: u32) -> SampledFrame {
             / samples.len().max(1) as u32;
         texture.push(deviation);
     }
-    SampledFrame { cols: xs.len(), luma, texture }
+    SampledFrame {
+        cols: xs.len(),
+        luma,
+        texture,
+    }
 }
 
 /// 比较「previous 的尾部 overlap 行」与「current 的头部 overlap 行」。
@@ -884,7 +892,8 @@ fn compare_offset(
     let abort_above = limit + 12.0;
     let mut running: u64 = 0;
     for y in 0..overlap {
-        if use_texture && (current.texture[y] < TEXTURE_MIN || sticky.get(y).copied().unwrap_or(false))
+        if use_texture
+            && (current.texture[y] < TEXTURE_MIN || sticky.get(y).copied().unwrap_or(false))
         {
             continue;
         }

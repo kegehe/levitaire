@@ -788,6 +788,24 @@ pub struct ClipboardHistoryItem {
 /// 收藏项不参与滚动裁剪：裁剪只移除最旧的非收藏项，收藏项保留到上限 HISTORY_MAX。
 static HISTORY: Mutex<Vec<ClipboardHistoryItem>> = Mutex::new(Vec::new());
 
+/// 历史文件加载时发现的问题。`readonly` 为 true 表示磁盘上的历史文件可能完好
+/// 但读不出来，此时禁止写回：否则内存里的空历史会把用户的整份剪贴板记录覆盖掉。
+/// 损坏已备份等提示不阻止写入。
+static HISTORY_LOAD_ISSUE: Mutex<Option<crate::utils::storage::LoadIssue>> = Mutex::new(None);
+
+/// 历史文件的读取结果。
+enum HistoryLoad {
+    /// 文件不存在：首次使用，按空历史开始并允许写入。
+    Missing,
+    /// 成功读到内容。
+    Loaded(Vec<ClipboardHistoryItem>),
+    /// 内容损坏（hex / 解密 / 解析失败）：原文件已尽力旁置备份，可从空历史继续。
+    /// 携带展示给用户的备份提示。
+    Corrupt(String),
+    /// 文件存在但读不出来（占用 / 权限 / IO）：必须拒绝写回。
+    Failed(String),
+}
+
 /// 预览文本最大长度
 const PREVIEW_MAX: usize = 60;
 
@@ -828,15 +846,27 @@ fn history_path() -> PathBuf {
 }
 
 /// 启动时从本地文件恢复剪贴板历史。文件不存在、解析失败或解密失败时
-/// 保持当前（默认空）历史，不影响正常启动。
+/// 保持当前（默认空）历史，不影响正常启动；只有「文件存在但读不出来」会
+/// 进入只读，禁止后续保存覆盖原文件。
 pub fn load_history() {
     if !get_history_enabled() {
         clear_history();
         return;
     }
-    let items = load_history_from(&history_path());
-    if items.is_empty() {
-        return;
+    let (items, issue) = match load_history_checked(&history_path()) {
+        HistoryLoad::Loaded(items) => (items, None),
+        HistoryLoad::Missing => (Vec::new(), None),
+        HistoryLoad::Corrupt(message) => (
+            Vec::new(),
+            Some(crate::utils::storage::LoadIssue::info(message)),
+        ),
+        HistoryLoad::Failed(message) => (
+            Vec::new(),
+            Some(crate::utils::storage::LoadIssue::readonly(message)),
+        ),
+    };
+    if let Ok(mut flag) = HISTORY_LOAD_ISSUE.lock() {
+        *flag = issue;
     }
     if let Ok(mut hist) = HISTORY.lock() {
         *hist = items;
@@ -911,23 +941,69 @@ pub fn set_history_enabled(enabled: bool) {
 
 /// 读取并解密历史文件，过滤空文本后裁剪到 HISTORY_MAX 上限。
 /// 任何失败（文件缺失/损坏/解密失败）都返回空 Vec，不 panic。
+/// 仅供测试使用：不产生备份等副作用。
+#[cfg(test)]
 fn load_history_from(path: &Path) -> Vec<ClipboardHistoryItem> {
-    let content = match std::fs::read_to_string(path) {
-        Ok(c) => c,
-        Err(_) => return Vec::new(),
+    match std::fs::read_to_string(path) {
+        Ok(content) => parse_history(&content).unwrap_or_default(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// 读取历史文件并区分失败类型，供启动加载使用。
+///
+/// - 文件不存在 / 内容损坏：可从空历史继续（损坏文件先旁置备份）；
+/// - 读取失败（占用 / 权限 / IO）：原文件可能完好，返回原因并进入只读。
+fn load_history_checked(path: &Path) -> HistoryLoad {
+    let content = match crate::utils::storage::read_file(path, "剪贴板历史文件") {
+        crate::utils::storage::ReadFile::Read(content) => content,
+        crate::utils::storage::ReadFile::Missing => return HistoryLoad::Missing,
+        crate::utils::storage::ReadFile::Corrupt => {
+            return corrupt_fallback(path, "历史文件不是合法 UTF-8")
+        }
+        crate::utils::storage::ReadFile::Failed { message } => return HistoryLoad::Failed(message),
     };
+    match parse_history(&content) {
+        Some(items) => HistoryLoad::Loaded(items),
+        None => corrupt_fallback(path, "历史文件无法解密或解析"),
+    }
+}
+
+/// 内容损坏时先把原文件旁置备份，再从空历史开始。
+/// 备份失败时原文件仍占着原路径，必须改为只读。
+fn corrupt_fallback(path: &Path, detail: &str) -> HistoryLoad {
+    match crate::utils::storage::backup_corrupt_file(path, "剪贴板历史文件") {
+        Ok(backup) => {
+            crate::utils::logger::log(
+                "quick_input",
+                &format!("{detail}，已备份: {}", backup.display()),
+            );
+            let backup_name = backup
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| backup.display().to_string());
+            HistoryLoad::Corrupt(format!(
+                "剪贴板历史文件内容损坏，已备份为 {backup_name}，本次从空历史开始"
+            ))
+        }
+        Err(message) => HistoryLoad::Failed(message),
+    }
+}
+
+/// 解密并解析历史文件内容；任一步失败返回 `None`。
+fn parse_history(content: &str) -> Option<Vec<ClipboardHistoryItem>> {
     let bytes = match crate::utils::crypto::from_hex(content.trim()) {
         Ok(b) => b,
         Err(e) => {
             crate::utils::logger::log("quick_input", &format!("历史文件 hex 解码失败: {}", e));
-            return Vec::new();
+            return None;
         }
     };
     let plaintext = match crate::utils::crypto::decrypt(&bytes) {
         Ok(p) => p,
         Err(e) => {
             crate::utils::logger::log("quick_input", &format!("历史文件解密失败: {}", e));
-            return Vec::new();
+            return None;
         }
     };
     match serde_json::from_slice::<Vec<ClipboardHistoryItem>>(&plaintext) {
@@ -937,13 +1013,30 @@ fn load_history_from(path: &Path) -> Vec<ClipboardHistoryItem> {
             items.dedup_by(|current, previous| current.text == previous.text);
             // 按保留条数裁剪：收藏项不受保留条数限制，仅受 HISTORY_MAX 上限约束。
             trim_history(&mut items);
-            items
+            Some(items)
         }
         Err(e) => {
             crate::utils::logger::log("quick_input", &format!("历史文件解析失败: {}", e));
-            Vec::new()
+            None
         }
     }
+}
+
+/// 历史文件当前是否允许写回。启动时读取失败会设置只读原因，直到文件可删除
+/// （用户显式清空）或重启应用。
+fn history_write_allowed() -> bool {
+    HISTORY_LOAD_ISSUE
+        .lock()
+        .map(|issue| issue.as_ref().map_or(true, |issue| !issue.is_readonly()))
+        .unwrap_or(true)
+}
+
+/// 历史文件加载时发现的问题（供设置页提示）。`None` 表示正常。
+pub fn history_storage_notice() -> Option<String> {
+    HISTORY_LOAD_ISSUE
+        .lock()
+        .ok()
+        .and_then(|issue| issue.as_ref().map(|issue| issue.message.clone()))
 }
 
 /// 将内存历史序列化、DPAPI 加密后原子写入文件（临时文件 + rename）。
@@ -957,6 +1050,10 @@ fn save_history() {
     let _guard = history_save_lock()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    // 启动时历史文件读不出来：原文件可能完好，内存里的空历史绝不能写回覆盖它。
+    if !history_write_allowed() {
+        return;
+    }
     let items = HISTORY.lock().map(|h| h.clone()).unwrap_or_default();
     if let Err(e) = save_history_to(&history_path(), &items) {
         crate::utils::logger::log("quick_input", &format!("保存剪贴板历史失败: {}", e));
@@ -1095,10 +1192,41 @@ pub fn clear_history() {
         let _guard = history_save_lock()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let _ = std::fs::remove_file(history_path());
+        // 删除文件与清空内存必须在同一把锁内：否则并发保存会拿旧快照把刚清掉的
+        // 历史重新写回文件。
+        let removed = remove_history_file(&history_path());
+        if let Ok(mut h) = HISTORY.lock() {
+            h.clear();
+        }
+        // 只有确认文件已不存在才解除只读。删除失败说明原文件可能仍完好，
+        // 保持只读，避免下一次保存把它覆盖掉。
+        if removed {
+            if let Ok(mut flag) = HISTORY_LOAD_ISSUE.lock() {
+                *flag = None;
+            }
+        }
     }
-    if let Ok(mut h) = HISTORY.lock() {
-        h.clear();
+    #[cfg(test)]
+    {
+        if let Ok(mut h) = HISTORY.lock() {
+            h.clear();
+        }
+        // 测试环境不落盘，直接解除只读。
+        if let Ok(mut flag) = HISTORY_LOAD_ISSUE.lock() {
+            *flag = None;
+        }
+    }
+}
+
+/// 删除历史文件；成功或文件本就不存在都返回 `true`，删除失败返回 `false`。
+fn remove_history_file(path: &Path) -> bool {
+    match std::fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            crate::utils::logger::log("quick_input", &format!("删除剪贴板历史文件失败: {error}"));
+            false
+        }
     }
 }
 
@@ -1431,10 +1559,11 @@ pub fn vk_to_name(vk: u16) -> String {
 mod tests {
     use super::{
         clear_history, get_history, get_history_enabled, get_history_limit, history_path,
-        is_dangerous_trigger_vk, is_tool_enabled, load_history, load_history_from,
-        parse_trigger_key, push_history, remove_history_item, save_history_to, set_history_enabled,
+        history_storage_notice, history_write_allowed, is_dangerous_trigger_vk, is_tool_enabled,
+        load_history, load_history_checked, load_history_from, parse_trigger_key, push_history,
+        remove_history_file, remove_history_item, save_history_to, set_history_enabled,
         set_history_favorite, set_history_limit, set_tool_enabled, should_tick_for_sector,
-        vk_to_name, ClipboardHistoryItem, HISTORY_DEFAULT_LIMIT, HISTORY_MAX,
+        vk_to_name, ClipboardHistoryItem, HistoryLoad, HISTORY_DEFAULT_LIMIT, HISTORY_MAX,
     };
 
     /// 串行化操作全局 HISTORY 的测试，避免并行运行互相污染
@@ -1845,6 +1974,125 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
         set_history_limit(HISTORY_DEFAULT_LIMIT);
+    }
+
+    /// 文件存在但读不出来（占用 / 权限 / IO）时必须报告只读，而不是返回空历史：
+    /// 否则下一次保存会把用户的整份剪贴板记录覆盖掉。
+    #[test]
+    fn unreadable_history_file_is_reported_as_failed() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitaire_test_hist_unreadable_{}",
+            std::process::id()
+        ));
+        // 用目录占位模拟「文件在、但读取失败」。
+        let path = dir.join("clipboard_history.json");
+        std::fs::create_dir_all(&path).unwrap();
+
+        match load_history_checked(&path) {
+            HistoryLoad::Failed(message) => {
+                assert!(
+                    message.contains("读取失败"),
+                    "错误信息应说明读取失败: {message}"
+                );
+            }
+            _ => panic!("读取失败必须报告，不能当成空历史"),
+        }
+        assert!(path.is_dir(), "原文件位置不能被改写或删除");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 内容损坏时先旁置备份、再从空历史开始：备份成功才允许后续写入，
+    /// 原文件必须完整留在备份里。
+    #[test]
+    fn corrupt_history_file_is_backed_up_before_starting_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitaire_test_hist_corrupt_backup_{}",
+            std::process::id()
+        ));
+        // 同名目录可能残留自上一次失败的运行，先清干净再断言备份数量。
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard_history.json");
+        std::fs::write(&path, "not valid content").unwrap();
+
+        assert!(
+            matches!(load_history_checked(&path), HistoryLoad::Corrupt(ref message) if message.contains("已备份")),
+            "损坏备份后必须给用户一条可展示的提示"
+        );
+        assert!(!path.exists(), "损坏的原文件应已移走");
+        let backups: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "必须留下一份可恢复的备份");
+        assert_eq!(
+            std::fs::read_to_string(backups[0].path()).unwrap(),
+            "not valid content"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 删除失败（例如路径被占用）必须如实返回 false，让 clear_history 保持只读。
+    #[test]
+    fn remove_history_file_reports_failure_and_keeps_the_path() {
+        let dir =
+            std::env::temp_dir().join(format!("levitaire_test_hist_remove_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clipboard_history.json");
+        // 目录占位：remove_file 必定失败。
+        std::fs::create_dir_all(&path).unwrap();
+
+        assert!(!remove_history_file(&path), "删除目录必须报告失败");
+        assert!(path.is_dir(), "失败时不能动原路径");
+
+        let _ = std::fs::remove_dir_all(&path);
+        assert!(remove_history_file(&path), "文件本就不存在视为已删除");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 启动时读取失败 → 写回闸门关闭；显式清空后才重新允许写入。
+    #[test]
+    fn unreadable_history_file_blocks_persistence_until_cleared() {
+        let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = history_path();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
+        // 目录占位模拟「文件在、但读取失败」。
+        std::fs::create_dir_all(&path).unwrap();
+
+        set_history_enabled(true);
+        load_history();
+        assert!(history_storage_notice().is_some(), "必须暴露只读原因");
+        assert!(!history_write_allowed(), "只读期间禁止写回");
+
+        let _ = std::fs::remove_dir_all(&path);
+        clear_history();
+        assert!(history_storage_notice().is_none());
+        assert!(history_write_allowed(), "清空后应恢复可写");
+    }
+
+    /// 损坏文件已备份后只提示、不封锁写入：不能因为一次解析失败就让用户
+    /// 本场会话的新剪贴板记录全部丢失。
+    #[test]
+    fn corrupt_history_file_keeps_writes_allowed() {
+        let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let path = history_path();
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::write(&path, "not valid content").unwrap();
+
+        set_history_enabled(true);
+        load_history();
+        let notice = history_storage_notice().expect("损坏备份后必须提示用户");
+        assert!(notice.contains("已备份"), "提示应说明已备份: {notice}");
+        assert!(history_write_allowed(), "损坏已备份后应允许继续写入");
+
+        clear_history();
+        assert!(history_storage_notice().is_none());
     }
 
     /// 损坏文件 / 非法内容 / 文件缺失均应被安全忽略（返回空），不 panic

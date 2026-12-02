@@ -80,6 +80,16 @@ const CATEGORY_RANK: Record<ToolCategory, number> = {
   system: 2,
 };
 
+/** 会产生「工具已启用、但附带快捷键注册失败」警告的工具 → 快捷键自检条目 id。
+ * 面板显示时用 check_hotkey_conflicts 复核这些条目，冲突解除后把过期提示清掉。 */
+const HOTKEY_WARNING_SLOTS: Record<string, string> = { todo: "todo-quick-add" };
+
+/** check_hotkey_conflicts 返回条目中本组件关心的部分（与设置页自检同源）。 */
+type HotkeyConflictStatus = {
+  id: string;
+  status: "disabled" | "available" | "internal-conflict" | "external-conflict" | "invalid";
+};
+
 function ToolPalette() {
   const [enabledIds, setEnabledIds] = useState<string[]>(() => getEnabledTools());
   // ref 镜像最新 enabledIds，供异步失败回滚读取当前真值，避免闭包陈旧
@@ -91,6 +101,13 @@ function ToolPalette() {
   const syncGeneration = useRef(0);
   const [activating, setActivating] = useState(false);
   const [activateError, setActivateError] = useState<string | null>(null);
+  // 工具已启用、但附带资源（如全局快捷键）申请失败的警告。与 activateError 分开，
+  // 因为「点卡片启用后直接激活」的路径会清空 activateError，警告不该被一起吞掉。
+  // 带上工具 id：同一工具下次开关成功（冲突已解除）时自动消失，其它工具的开关不受影响。
+  const [hotkeyWarning, setHotkeyWarning] = useState<{ id: string; text: string } | null>(null);
+  // ref 镜像：面板显示时的复核回调不该因为警告变化而重绑监听器
+  const hotkeyWarningRef = useRef(hotkeyWarning);
+  hotkeyWarningRef.current = hotkeyWarning;
   // 「全部开启 / 全部关闭」的批量失败汇总。逐项失败的细节只写进控制台，用户看不到，
   // 界面上必须指出「哪几项没生效」，否则只能对着面板一条条试。
   const [batchError, setBatchError] = useState<string | null>(null);
@@ -208,7 +225,7 @@ function ToolPalette() {
     lastSizeRef.current = size;
     getCurrentWebviewWindow().setSize(new LogicalSize(width, height)).catch(console.error);
     clampWindowToWorkArea(width, height);
-  }, [enabledIds, activateError, batchError]);
+  }, [enabledIds, activateError, hotkeyWarning, batchError]);
 
   // 与后端真值同步：text-toolbar / screenshot 的启用状态持久化于 config.json，
   // localStorage 仅作前端默认。挂载时及每次窗口获焦时以后端为准修正勾选，
@@ -248,6 +265,31 @@ function ToolPalette() {
   useEffect(() => {
     syncFromBackend();
   }, [syncFromBackend]);
+
+  // 面板每次显示时复核已有的快捷键警告：用户可能已到设置页把快捷键换成可用的组合键。
+  // 判定与设置页的冲突自检同源（check_hotkey_conflicts），只有仍处于
+  // 「注册失败 / 格式无效」才保留提示；已可用或工具已关闭都说明旧提示过期了。
+  const refreshHotkeyWarning = useCallback(async () => {
+    const current = hotkeyWarningRef.current;
+    if (!current) return;
+    const entryId = HOTKEY_WARNING_SLOTS[current.id];
+    if (!entryId) return;
+    try {
+      const results = await invoke<HotkeyConflictStatus[]>("check_hotkey_conflicts");
+      const status = results.find((result) => result.id === entryId)?.status;
+      // 只有「已可用 / 工具已关闭」才能确认旧提示过期：外部占用、Levitaire
+      // 内部同键冲突（internal-conflict）与格式无效都仍不可用，提示必须保留。
+      const stillFailing =
+        status === "external-conflict" || status === "internal-conflict" || status === "invalid";
+      if (!stillFailing) {
+        // 按对象身份判断：复核发出后用户可能又触发了一次新的冲突警告，
+        // 那份是比本次快照更新的状态，不能被旧结果清掉。
+        setHotkeyWarning((warning) => (warning === current ? null : warning));
+      }
+    } catch (error) {
+      console.error("刷新快捷键冲突提示失败:", error);
+    }
+  }, []);
 
   // 隐藏面板：本地可见态 + 广播 + 原生隐藏三件事总是一起做。
   // **所有**隐藏入口（Esc、关闭按钮、失焦、点击留白、激活工具后收起）都必须走这里：
@@ -345,6 +387,7 @@ function ToolPalette() {
         void emit("levitaire-palette-visibility", true);
         // 每次显示面板时重新与后端真值同步（覆盖常驻窗口期间外部可能的状态变更）
         syncFromBackend();
+        void refreshHotkeyWarning();
       }
     });
     return () => {
@@ -354,7 +397,7 @@ function ToolPalette() {
       if (focusLossTimer.current) clearTimeout(focusLossTimer.current);
       unFocus.then((fn) => fn());
     };
-  }, [syncFromBackend, hidePalette]);
+  }, [syncFromBackend, hidePalette, refreshHotkeyWarning]);
 
   const toggleEnabled = async (id: string): Promise<boolean> => {
     // 用 ref 读取当前真值而非 render 闭包中的 enabledIds：
@@ -391,8 +434,16 @@ function ToolPalette() {
       // 命令名统一由 registry 的 BACKEND_TOOLS 提供：这里曾手写第二张 id→命令表，
       // 新增工具时两张表一旦不同步，开关就会静默退化成「只改前端状态」（通用工具踩过）。
       const command = backendSetterFor(id);
-      if (command) await invoke(command, { enabled });
-      else
+      if (command) {
+        // 后端可能带回「工具已启用但附带热键冲突」之类的警告文案：
+        // 此时开关保持开启，只把冲突提示给用户。警告独立于 activateError，
+        // 否则点卡片启用后紧随的激活流程会把它清掉。
+        const warning = await invoke<string | null>(command, { enabled });
+        // 有警告就记下来；没有警告说明该工具本次申请顺利（可能冲突已解除），
+        // 清掉它自己的旧警告。其它工具的警告不受影响，避免「全部开启」逐项下发时互相覆盖。
+        if (typeof warning === "string" && warning) setHotkeyWarning({ id, text: warning });
+        else setHotkeyWarning((current) => (current?.id === id ? null : current));
+      } else
         console.warn(
           `[ToolPalette] 工具 ${id} 未在 registry 的 BACKEND_TOOLS 登记，启用状态不会同步到后端`,
         );
@@ -660,6 +711,11 @@ function ToolPalette() {
           {activateError && (
             <button className="palette-error" onClick={() => setActivateError(null)} type="button">
               {activateError}
+            </button>
+          )}
+          {hotkeyWarning && (
+            <button className="palette-error" onClick={() => setHotkeyWarning(null)} type="button">
+              {hotkeyWarning.text}
             </button>
           )}
           {batchError && (

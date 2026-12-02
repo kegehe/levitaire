@@ -108,6 +108,11 @@ pub struct CleanStatus {
     /// 规则表加载失败的说明。**独立字段**，不与任务错误混用：
     /// 规则表没加载上时整个功能不可用，性质与"某次任务失败"完全不同。
     pub rules_error: Option<String>,
+    /// 启动期维护（如隔离区到期清理）是否在进行中。
+    ///
+    /// **与 `phase` 分开**：维护不改写扫描 / 清理任务的阶段，但界面同样必须
+    /// 暂停发起新操作 —— 否则命令会以"已有一个任务在进行中"被拒，界面却显示空闲。
+    pub maintenance: bool,
 }
 
 /// 空间账目。**必须分栏**（§10.2）：隔离区的空间是延迟释放的 —— 同卷 move 不释放任何
@@ -149,6 +154,7 @@ impl Default for CleanStatus {
             discoveries: Vec::new(),
             error: None,
             rules_error: None,
+            maintenance: false,
         }
     }
 }
@@ -202,6 +208,9 @@ pub struct CleanState {
     /// I9 长任务单飞。**判定与置位在同一条 `compare_exchange` 上**，
     /// 不存在"两个任务都看到没人跑"的竞态（对标 `updater::try_begin_install`）。
     busy: AtomicBool,
+    /// 启动期维护（隔离区到期清理）。与 `busy` 分开：它只用于让界面知道
+    /// "现在不是空闲"，不参与 I9 判定（判定仍由 `busy` 的 CAS 负责）。
+    maintenance: AtomicBool,
 }
 
 impl CleanState {
@@ -231,7 +240,14 @@ impl CleanState {
                 discovery_seq: 0,
             }),
             busy: AtomicBool::new(false),
+            maintenance: AtomicBool::new(false),
         }
+    }
+
+    /// 标记/清除启动期维护状态。维护本身仍先抢 `busy` 闸门，这个标记
+    /// 只负责让界面把按钮置为不可用（`phase` 不描述这类操作）。
+    pub fn set_maintenance(&self, on: bool) {
+        self.maintenance.store(on, Ordering::SeqCst);
     }
 
     // ── discovery_id ────────────────────────────────────────────────
@@ -411,10 +427,14 @@ impl CleanState {
     }
 
     pub fn snapshot(&self) -> CleanStatus {
-        self.inner
+        let mut status = self
+            .inner
             .lock()
             .map(|g| g.status.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        // 维护状态是原子量，不进锁里的 status：每次快照都读实时值。
+        status.maintenance = self.maintenance.load(Ordering::SeqCst);
+        status
     }
 
     pub fn rules(&self) -> Vec<CleanRule> {
@@ -710,6 +730,7 @@ pub fn start(
             discoveries: Vec::new(),
             error: None,
             rules_error: None,
+            maintenance: false,
         };
     });
     let snapshot = publish(app);
@@ -1034,12 +1055,16 @@ fn validate_rule_ids(rule_ids: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// 隔离区保留期。设置项缺失时用默认值 —— **不因为读不到设置就退化成 0**：
-/// 0 意味着"不自动清理"，虽然方向相反，但同样不该由一次读失败来决定。
+/// 隔离区保留期。配置没有可靠加载时返回 0（不自动清理）。
+///
+/// ★ **不能退回默认 7 天**：读取失败或内容损坏都会让内存里变成默认配置，用户
+/// 实际可能设的是 0（永不自动删）或 30 天，按 7 天永久删除等于用一次加载事故
+/// 改变保留语义。返回 0 只会推迟清理，不会误删；下次能读到设置时再清。
 fn quarantine_retention_days(app: &AppHandle) -> u32 {
     app.try_state::<crate::config::ConfigManager>()
+        .filter(|manager| manager.is_reliable())
         .and_then(|manager| manager.get_system_cleaner_quarantine_days().ok())
-        .unwrap_or(quarantine::DEFAULT_RETENTION_DAYS)
+        .unwrap_or(0)
 }
 
 // ── 发现目标的度量（只读）────────────────────────────────────────────────

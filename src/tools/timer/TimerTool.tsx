@@ -328,6 +328,9 @@ function TimerTool() {
    *  source 标记这条提示由哪个操作产生，成功时只撤掉同一操作的旧提示 ——
    *  否则「开始失败」会被之后任意一次成功的操作顺带清掉，看起来像开始其实成功了。 */
   const [errorNotice, setErrorNotice] = useState<{ id: number; text: string; source: string } | null>(null);
+  // 数据文件读取失败/损坏的提示。必须常驻：它说明「本场会话不会保存」，
+  // 跟着操作提示自动消失会让用户误以为只是某一次操作失败。
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const errorNoticeSeq = useRef(0);
   const showErrorNotice = useCallback((text: string, source: string) => {
     // 自增序号而非时间戳：同一毫秒内的两次失败会拿到相同 id，effect 依赖不变就不会重排倒计时
@@ -487,6 +490,10 @@ function TimerTool() {
     let changedSinceMount = false;
     let cancelled = false;
     invoke<TimersPayload>("get_timers").then((payload) => { if (!cancelled && !changedSinceMount) applyPayload(payload); }).catch(() => {});
+    // 数据文件读不出来时后端会拒绝保存：窗口打开就先说明原因，常驻显示。
+    invoke<string | null>("get_timer_storage_notice").then((notice) => {
+      if (!cancelled && typeof notice === "string" && notice) setStorageNotice(notice);
+    }).catch(() => {});
     const unlisten = listen<TimersPayload>("timers-changed", (event) => { changedSinceMount = true; applyPayload(event.payload); });
     return () => { cancelled = true; void unlisten.then((stop) => stop()); };
   }, [applyTimers, clearErrorNotice, showErrorNotice]);
@@ -839,6 +846,10 @@ function TimerTool() {
       </div>
     </header>
     {/* 失败提示固定排在工具条下方：各视图内容结构不同，挂在视图内部会随页签消失/挪位 */}
+    {storageNotice && <p className="timer-error-notice" role="alert">
+      <Icon name="AlertCircle" size={12} />
+      <span>{storageNotice}</span>
+    </p>}
     {errorNotice && <p key={errorNotice.id} className="timer-error-notice" role="alert">
       <Icon name="AlertCircle" size={12} />
       <span>{errorNotice.text}</span>

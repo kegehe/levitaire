@@ -188,6 +188,145 @@ describe("ToolPalette", () => {
     expect(card.classList.contains("is-enabled")).toBe(true);
   });
 
+  it("后端带回热键冲突警告时，工具仍保持启用并显示提示", async () => {
+    // 全局快捷键被其他程序占用时，后端改为「启用成功 + 警告文案」返回：
+    // 开关不能回滚（否则用户即使不用快捷键也开不了工具），冲突只作为提示显示。
+    const warning = "待办已启用，但快速添加快捷键 Ctrl+Alt+T 注册失败（快捷键已被其他程序占用）";
+    mockInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "set_todo_enabled") return Promise.resolve(warning);
+      // getter 一律返回未启用，确保点开关走的是「启用」分支
+      if (cmd.startsWith("get_")) return Promise.resolve(false);
+      return Promise.resolve(true);
+    }) as never);
+    const { container } = render(<ToolPalette />);
+    await act(flush);
+
+    const card = container.querySelector<HTMLElement>('[data-tool-id="todo"]')!;
+    fireEvent.click(card.querySelector(".palette-toggle")!);
+    await act(flush);
+
+    expect(card.classList.contains("is-enabled")).toBe(true);
+    const banners = Array.from(container.querySelectorAll(".palette-error"));
+    expect(banners.map((banner) => banner.textContent)).toContain(warning);
+
+    // 再点卡片走激活流程：其中 setActivateError(null) 不得把这条警告一起清掉
+    fireEvent.click(card);
+    await act(flush);
+    expect(
+      Array.from(container.querySelectorAll(".palette-error")).map((banner) => banner.textContent),
+    ).toContain(warning);
+
+    // 提示可手动关闭
+    fireEvent.click(container.querySelector(".palette-error")!);
+    await act(flush);
+    expect(container.querySelector(".palette-error")).toBeNull();
+  });
+
+  it("点未启用的卡片启用并直接激活时，冲突警告同样保留", async () => {
+    // 真实入口：卡片点击会先 toggleEnabled（产生警告）再进入激活流程，
+    // 激活前的 setActivateError(null) 不能把这条警告顺手清掉。
+    const warning = "待办已启用，但快速添加快捷键 Ctrl+Alt+T 注册失败";
+    mockInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "set_todo_enabled") return Promise.resolve(warning);
+      if (cmd.startsWith("get_")) return Promise.resolve(false);
+      return Promise.resolve(true);
+    }) as never);
+    const { container } = render(<ToolPalette />);
+    await act(flush);
+
+    const card = container.querySelector<HTMLElement>('[data-tool-id="todo"]')!;
+    fireEvent.click(card);
+    await act(flush);
+
+    expect(card.classList.contains("is-enabled")).toBe(true);
+    expect(mockInvoke).toHaveBeenCalledWith("show_todo_window");
+    expect(
+      Array.from(container.querySelectorAll(".palette-error")).map((banner) => banner.textContent),
+    ).toContain(warning);
+  });
+
+  it("快捷键警告只跟随产生它的工具：其它工具开关不清，同一工具下次成功才清", async () => {
+    const warning = "待办已启用，但快速添加快捷键 Ctrl+Alt+T 注册失败";
+    let todoWarning: string | null = warning;
+    mockInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "set_todo_enabled") return Promise.resolve(todoWarning);
+      if (cmd.startsWith("get_")) return Promise.resolve(false);
+      return Promise.resolve(true);
+    }) as never);
+    const { container } = render(<ToolPalette />);
+    await act(flush);
+
+    fireEvent.click(
+      container
+        .querySelector<HTMLElement>('[data-tool-id="todo"]')!
+        .querySelector(".palette-toggle")!,
+    );
+    await act(flush);
+    expect(container.querySelector(".palette-error")).not.toBeNull();
+
+    // 开另一个工具不该把待办的冲突提示清掉
+    fireEvent.click(
+      container
+        .querySelector<HTMLElement>('[data-tool-id="timer"]')!
+        .querySelector(".palette-toggle")!,
+    );
+    await act(flush);
+    expect(
+      Array.from(container.querySelectorAll(".palette-error")).map((banner) => banner.textContent),
+    ).toContain(warning);
+
+    // 待办自己再开关一次且不再报冲突（用户已改键）→ 旧提示过期，自动消失
+    todoWarning = null;
+    fireEvent.click(
+      container
+        .querySelector<HTMLElement>('[data-tool-id="todo"]')!
+        .querySelector(".palette-toggle")!,
+    );
+    await act(flush);
+    expect(container.querySelector(".palette-error")).toBeNull();
+  });
+
+  it("面板再次显示时复核快捷键警告：冲突解除后过期提示消失", async () => {
+    const warning = "待办已启用，但快速添加快捷键 Ctrl+Alt+T 注册失败";
+    let conflictStatus: "external-conflict" | "internal-conflict" | "available" = "external-conflict";
+    mockInvoke.mockImplementation(((cmd: string) => {
+      if (cmd === "set_todo_enabled") return Promise.resolve(warning);
+      if (cmd === "check_hotkey_conflicts")
+        return Promise.resolve([
+          { id: "todo-quick-add", hotkey: "Ctrl+Alt+T", status: conflictStatus, message: "" },
+        ]);
+      if (cmd.startsWith("get_")) return Promise.resolve(false);
+      return Promise.resolve(true);
+    }) as never);
+    const { container } = render(<ToolPalette />);
+    await act(flush);
+
+    fireEvent.click(
+      container
+        .querySelector<HTMLElement>('[data-tool-id="todo"]')!
+        .querySelector(".palette-toggle")!,
+    );
+    await act(flush);
+    expect(container.querySelector(".palette-error")).not.toBeNull();
+
+    // 冲突仍在：重新显示面板后提示保留
+    act(() => emitMockFocus(true));
+    await act(flush);
+    expect(container.querySelector(".palette-error")).not.toBeNull();
+
+    // 两个工具同键（Levitaire 内部冲突）同样是注册失败，提示也不能清
+    conflictStatus = "internal-conflict";
+    act(() => emitMockFocus(true));
+    await act(flush);
+    expect(container.querySelector(".palette-error")).not.toBeNull();
+
+    // 用户到设置页换了可用的组合键 → 重新显示面板时复核为可用，提示消失
+    conflictStatus = "available";
+    act(() => emitMockFocus(true));
+    await act(flush);
+    expect(container.querySelector(".palette-error")).toBeNull();
+  });
+
   it("「全部关闭」逐项串行下发：上一项未完成前不发下一项", async () => {
     // 并发下发会让后端窗口清理互相打架：set_screenshot_enabled(false) 的会话清理会按
     // `*_VISIBLE_BEFORE_SESSION` 标记把刚被 hide 的时钟/待办重新 show 回来。

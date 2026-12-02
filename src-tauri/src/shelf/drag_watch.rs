@@ -99,9 +99,7 @@ fn point_in_file_view(x: i32, y: i32) -> bool {
         while !hwnd.0.is_null() {
             let mut buffer = [0u16; 64];
             let len = GetClassNameW(hwnd, &mut buffer);
-            if len > 0
-                && String::from_utf16_lossy(&buffer[..len as usize]) == "SHELLDLL_DefView"
-            {
+            if len > 0 && String::from_utf16_lossy(&buffer[..len as usize]) == "SHELLDLL_DefView" {
                 return true;
             }
             hwnd = match GetParent(hwnd) {

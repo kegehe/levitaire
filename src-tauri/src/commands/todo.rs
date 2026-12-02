@@ -18,6 +18,12 @@ pub fn get_deleted_todos(
     state.deleted()
 }
 
+/// 待办文件读取失败的原因。前端据此在窗口打开时提示「本次运行不会保存」。
+#[tauri::command]
+pub fn get_todo_storage_notice(state: State<'_, crate::todo::TodoStore>) -> Option<String> {
+    state.load_notice()
+}
+
 #[tauri::command]
 pub fn purge_deleted_todos(
     app: tauri::AppHandle,
@@ -59,12 +65,15 @@ pub async fn export_todos(
     Ok(true)
 }
 
-/// 从 JSON 导入待办（异步原因同 [`export_todos`]）。
+/// 选择待办 JSON 文件并返回覆盖预览（异步原因同 [`export_todos`]）。
+///
+/// 这里**不写入**任何数据：导入是整份替换，必须由前端展示「将覆盖 N 条任务」
+/// 并由用户确认后再调用 [`apply_todo_import`]。
 #[tauri::command]
 pub async fn import_todos(
     app: tauri::AppHandle,
     state: State<'_, crate::todo::TodoStore>,
-) -> Result<bool, String> {
+) -> Result<Option<crate::todo::TodoImportPreview>, String> {
     let guard = DialogTopmostGuard::suspend(&app, &["todo-overlay"]);
     let mut dialog = rfd::FileDialog::new().add_filter("Todo JSON", &["json"]);
     if let Some(owner) = guard.owner() {
@@ -75,11 +84,26 @@ pub async fn import_todos(
         .map_err(|e| format!("打开对话框任务失败: {}", e))?;
     drop(guard);
     let Some(path) = picked else {
-        return Ok(false);
+        return Ok(None);
     };
-    state.import_from(&path)?;
-    let _ = app.emit("todo-changed", serde_json::json!({ "imported": true }));
-    Ok(true)
+    state.import_preview(&path).map(Some)
+}
+
+/// 应用用户已确认的导入：整份替换现有待办（覆盖前自动备份原文件）。
+///
+/// 备份 + 整份重写是阻塞 IO，且期间持有数据锁：放到阻塞线程池执行，
+/// 避免像同步命令那样卡住 WebView 与同进程的其它 IPC。
+#[tauri::command]
+pub async fn apply_todo_import(path: String, app: tauri::AppHandle) -> Result<(), String> {
+    let handle = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = handle.state::<crate::todo::TodoStore>();
+        state.import_from(std::path::Path::new(&path))?;
+        let _ = handle.emit("todo-changed", serde_json::json!({ "imported": true }));
+        Ok::<(), String>(())
+    })
+    .await
+    .map_err(|error| format!("导入任务失败: {error}"))?
 }
 
 #[tauri::command]
@@ -317,32 +341,41 @@ pub fn set_todo_enabled(
     enabled: bool,
     app: tauri::AppHandle,
     config_manager: State<'_, ConfigManager>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let previous = config_manager.get_todo_enabled()?;
     if !enabled {
         if let Some(window) = app.get_webview_window("todo-overlay") {
             let _ = window.hide();
         }
     }
-    if enabled {
-        if let Ok(hotkey) = config_manager.get_todo_quick_add_hotkey() {
-            if !hotkey.is_empty() {
-                crate::hooks::hotkey::register_hotkey(
-                    crate::hooks::hotkey::HotkeySlotId::TodoQuickAdd,
-                    &hotkey,
-                )?;
-            }
+    let slot = crate::hooks::hotkey::HotkeySlotId::TodoQuickAdd;
+    let hotkey = config_manager
+        .get_todo_quick_add_hotkey()
+        .unwrap_or_default();
+    let mut hotkey_warning = None;
+    if let Err(error) = crate::hooks::hotkey::sync_registration_with_enabled(slot, enabled, &hotkey)
+    {
+        // 快捷键注册失败（通常是被其他程序占用）不该拦住工具本身的启用：
+        // 待办窗口照常可用，冲突以警告形式回给前端提示，与截图/草稿/录屏一致。
+        crate::utils::logger::log(
+            "hotkey",
+            &format!("更新待办启用状态时同步快捷键失败: {}", error),
+        );
+        if enabled {
+            hotkey_warning = Some(format!(
+                "待办已启用，但快速添加快捷键 {} 注册失败（{}），可到设置页检查快捷键设置",
+                hotkey, error
+            ));
         }
-    } else {
-        crate::hooks::hotkey::unregister_hotkey(crate::hooks::hotkey::HotkeySlotId::TodoQuickAdd);
     }
     if let Err(error) = config_manager.update_todo_enabled(enabled) {
-        let slot = crate::hooks::hotkey::HotkeySlotId::TodoQuickAdd;
+        // update_todo_enabled 先改内存再落盘：保存失败时内存已是新值，必须显式回滚，
+        // 否则热键状态按 previous 恢复了、内存配置却停在 enabled，两边相反
+        //（截图/草稿/录屏的回滚分支也都重新写回 previous）。
+        let _ = config_manager.update_todo_enabled(previous);
         if previous {
-            if let Ok(hotkey) = config_manager.get_todo_quick_add_hotkey() {
-                if !hotkey.is_empty() {
-                    let _ = crate::hooks::hotkey::register_hotkey(slot, &hotkey);
-                }
+            if !hotkey.is_empty() {
+                let _ = crate::hooks::hotkey::register_hotkey(slot, &hotkey);
             }
         } else {
             crate::hooks::hotkey::unregister_hotkey(slot);
@@ -356,11 +389,8 @@ pub fn set_todo_enabled(
     if !enabled {
         let _ = app.emit("todo-reminders-silenced", ());
     }
-    crate::hooks::hotkey::set_slot_enabled(
-        crate::hooks::hotkey::HotkeySlotId::TodoQuickAdd,
-        enabled,
-    );
-    Ok(())
+    crate::hooks::hotkey::set_slot_enabled(slot, enabled);
+    Ok(hotkey_warning)
 }
 
 #[tauri::command]

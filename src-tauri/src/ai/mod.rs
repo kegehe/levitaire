@@ -267,7 +267,8 @@ impl AiService {
             "ai",
             &format!(
                 "AI 服务初始化, base_url: {}, model: {}",
-                config.base_url, config.model
+                crate::commands::redact_url_for_log(&config.base_url),
+                config.model
             ),
         );
         Self {
@@ -449,12 +450,16 @@ impl AiService {
         }
 
         let response = req.json(body).send().await.map_err(|e| {
+            // reqwest 的 Display 会带上完整 URL（可能含 userinfo/查询串凭据），
+            // 记录与返回前先剥离，避免凭据进入日志或界面。
+            let e = e.without_url();
             crate::utils::logger::log("ai", &format!("HTTP 请求失败: {}", e));
             format!("AI 请求失败: {}", e)
         })?;
 
         let status = response.status();
         let body_text = response.text().await.map_err(|e| {
+            let e = e.without_url();
             crate::utils::logger::log("ai", &format!("读取响应体失败: {}", e));
             format!("读取响应失败: {}", e)
         })?;
@@ -553,6 +558,7 @@ impl AiService {
         }
 
         let response = req.json(&request_body).send().await.map_err(|e| {
+            let e = e.without_url();
             crate::utils::logger::log("ai", &format!("流式 HTTP 请求失败: {}", e));
             format!("AI 请求失败: {}", e)
         })?;
@@ -587,7 +593,7 @@ impl AiService {
                 crate::utils::logger::log("ai", "streaming call cancelled, aborting read");
                 return Err("已取消".to_string());
             }
-            let chunk = chunk_result.map_err(|e| format!("读取流数据失败: {}", e))?;
+            let chunk = chunk_result.map_err(|e| format!("读取流数据失败: {}", e.without_url()))?;
             buffer.extend_from_slice(&chunk);
 
             // SSE 按行解析

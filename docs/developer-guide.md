@@ -294,7 +294,7 @@ pub fn count_words(text: String) -> Result<(usize, usize), String> {
    - `install_update` **不得再下载**（守卫 `install_path_never_downloads`）：它只做
      「读缓存包 → 复核签名 → `update.install()`」。这是「断网也能装」和「点击立刻开始装」
      （旧实现要重新 `check()` + 重新下载 96MB）的前提。
-   - 缓存在 `%APPDATA%/levitaire/updates/pending-<版本>.exe`，先写 `.part` 再 rename，
+   - 缓存在 `%LOCALAPPDATA%/levitaire/updates/pending-<版本>.exe`，先写 `.part` 再 rename，
      所以文件名一旦出现就是完整文件；**跨重启复用**（重启后检测到同一版本 + 缓存存在 →
      直接进就绪态，不再下一遍）。安装前还要用官方签名复核一次 —— 插件公开的 `install()`
      **不验签**（校验写死在 `download` 里），拆成两个时间点后必须自己补。

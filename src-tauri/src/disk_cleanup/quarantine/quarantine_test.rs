@@ -1,7 +1,7 @@
 //! 隔离区用例（§10 / §15.4）。
 //!
 //! 全过程都在临时目录里跑：隔离区会**真的搬运目录**，用例绝不能往用户的
-//! `%APPDATA%\levitaire\quarantine` 里写东西（`quarantine_dir()` 在 `cfg(test)` 下
+//! `%LOCALAPPDATA%\levitaire\quarantine` 里写东西（`quarantine_dir()` 在 `cfg(test)` 下
 //! 每个线程给一个独立临时根，正是为此）。
 //!
 //! 每个用例独占一个隔离根，因此可以放心断言 `list()` 的总数。
@@ -349,6 +349,46 @@ fn purge_expired_is_disabled_at_zero_days() {
     assert!(find_ok(&entry.id).is_some());
 
     purge(&entry.id).unwrap();
+}
+
+/// 到期但属于用户数据的条目**必须留在隔离区**（§10.1）：这类内容在任何保留期下
+/// 都只能由用户显式「彻底删除」，不能随保留期到期被静默永久删除。
+///
+/// 同一条用例里放一条普通条目作对照：它到期后**应当**被清理 —— 否则过滤条件写反
+/// （把所有条目都跳过）也能让"用户数据还在"的断言通过。
+#[test]
+fn expired_user_data_entries_are_never_purged_automatically() {
+    let src = source_dir("retention-userdata");
+    let doc = src.join("doc.txt");
+    fs::write(&doc, "precious").unwrap();
+    let junk = src.join("junk.bin");
+    fs::write(&junk, "junk").unwrap();
+
+    let id = job("retention-userdata");
+    let mut store = JobQuarantine::begin(&id).unwrap();
+    let kept = store.move_in(&doc, "manual", true).unwrap();
+    let gone = store.move_in(&junk, "manual", false).unwrap();
+    store.finish().unwrap();
+    assert!(kept.is_user_data, "这条应当被标记为用户数据");
+    assert!(!gone.is_user_data);
+
+    // 把两条的搬运时间都改到 8 天前，模拟保留期 7 天已到期
+    let dir = quarantine_dir().join(&id);
+    let mut manifest = read_manifest(&dir).unwrap();
+    let old = (chrono::Local::now() - chrono::Duration::days(8)).to_rfc3339();
+    for e in manifest.entries.iter_mut() {
+        e.moved_at = old.clone();
+    }
+    write_manifest(&dir, &manifest).unwrap();
+
+    assert_eq!(purge_expired(7), 1, "只该清理那条非用户数据条目");
+    let (stored, found) = find_ok(&kept.id).expect("用户数据条目应当还在隔离区");
+    assert!(found.is_user_data);
+    assert!(stored.exists(), "内容不该被永久删除");
+    assert_eq!(fs::read_to_string(&stored).unwrap(), "precious");
+    assert!(find_ok(&gone.id).is_none(), "到期的普通条目应当被自动清理");
+
+    purge(&kept.id).unwrap();
 }
 
 /// 隔离根被换成重解析点时必须拒绝使用 —— 否则我们写进去的东西会落到别处，

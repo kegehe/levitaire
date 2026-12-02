@@ -44,11 +44,10 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, LoadCursorW, PostMessageW,
-    RegisterClassExW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT,
-    WM_APP, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    RegisterClassExW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
+    HWND_TOPMOST, IDC_ARROW, LWA_ALPHA, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_SHOWNOACTIVATE, WM_APP, WM_CLOSE, WM_ERASEBKGND, WM_NCDESTROY, WM_PAINT, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 const MASK_CLASS: PCWSTR = w!("LevitaireSelectorMask");
@@ -70,9 +69,19 @@ pub struct RectI {
 }
 
 impl RectI {
-    const EMPTY: RectI = RectI { left: 0, top: 0, right: 0, bottom: 0 };
+    const EMPTY: RectI = RectI {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
     fn from_end(l: i32, t: i32, r: i32, b: i32) -> Self {
-        RectI { left: l, top: t, right: r, bottom: b }
+        RectI {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        }
     }
 }
 
@@ -190,7 +199,12 @@ pub fn end() -> Option<RectI> {
     }
     let ox = ORIGIN_X.load(Ordering::SeqCst);
     let oy = ORIGIN_Y.load(Ordering::SeqCst);
-    Some(RectI::from_end(last.left + ox, last.top + oy, last.right + ox, last.bottom + oy))
+    Some(RectI::from_end(
+        last.left + ox,
+        last.top + oy,
+        last.right + ox,
+        last.bottom + oy,
+    ))
 }
 
 /// 钩子收到抬起时调用：用抬起点补最后一帧，然后收口。
@@ -216,7 +230,12 @@ pub fn finish_at(x: i32, y: i32) -> Option<RectI> {
     request_refresh();
     let ox = ORIGIN_X.load(Ordering::SeqCst);
     let oy = ORIGIN_Y.load(Ordering::SeqCst);
-    Some(RectI::from_end(hole.left + ox, hole.top + oy, hole.right + ox, hole.bottom + oy))
+    Some(RectI::from_end(
+        hole.left + ox,
+        hole.top + oy,
+        hole.right + ox,
+        hole.bottom + oy,
+    ))
 }
 
 /// 同步收掉原生选区层，并排队销毁窗口。
@@ -296,7 +315,9 @@ fn create_now(overlay_hwnd: isize) {
         return;
     }
     unsafe {
-        let Ok(hinst) = GetModuleHandleW(None) else { return };
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return;
+        };
         let x = ORIGIN_X.load(Ordering::SeqCst);
         let y = ORIGIN_Y.load(Ordering::SeqCst);
 
@@ -322,7 +343,9 @@ fn create_now(overlay_hwnd: isize) {
             .ok()
         };
 
-        let Some(mask) = create(MASK_CLASS, MASK_TITLE) else { return };
+        let Some(mask) = create(MASK_CLASS, MASK_TITLE) else {
+            return;
+        };
         let Some(frame) = create(FRAME_CLASS, FRAME_TITLE) else {
             let _ = DestroyWindow(mask);
             return;
@@ -378,12 +401,14 @@ fn destroy_now() {
 
 fn register_classes() -> bool {
     unsafe {
-        let Ok(hinst) = GetModuleHandleW(None) else { return false };
+        let Ok(hinst) = GetModuleHandleW(None) else {
+            return false;
+        };
         let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-        let classes: [(PCWSTR, unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT); 2] = [
-            (MASK_CLASS, mask_wndproc),
-            (FRAME_CLASS, frame_wndproc),
-        ];
+        let classes: [(
+            PCWSTR,
+            unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+        ); 2] = [(MASK_CLASS, mask_wndproc), (FRAME_CLASS, frame_wndproc)];
         for (class, proc_) in classes {
             let wc = WNDCLASSEXW {
                 cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -568,7 +593,6 @@ unsafe extern "system" fn frame_wndproc(
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
-
 
 #[cfg(test)]
 mod guard_tests {

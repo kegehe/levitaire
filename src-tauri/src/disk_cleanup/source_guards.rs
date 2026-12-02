@@ -700,6 +700,41 @@ fn builtin_table_has_unique_ids_and_the_expected_first_batch() {
     }
 }
 
+/// 「Levitaire 更新包缓存」必须指向 updater 真正落盘的位置。
+///
+/// 安装包缓存从 Roaming 迁到 Local 后，规则表没跟着改，表现是这一项永远显示
+/// 「未安装 / 0 B」，而真正占空间的安装包在哪都清不到。把规则字段与
+/// [`crate::updater::CACHE_SUBDIR`] 绑在一起：缓存目录再挪动时这条先红。
+///
+/// 直接读 JSON 而不走 `parse_and_validate`：这里只校验字段本身，
+/// 规则表能否通过校验由 `builtin_table_passes_the_same_validator` 负责，
+/// 免得本机环境（例如被重定向的目录）让这条守卫红在与它无关的地方。
+#[test]
+fn updater_cache_rule_points_at_the_actual_cache_dir() {
+    let json: serde_json::Value =
+        serde_json::from_str(super::rules::builtin_json()).expect("内置规则表不是合法 JSON");
+    let rule = json["rules"]
+        .as_array()
+        .expect("内置规则表没有 rules 数组")
+        .iter()
+        .find(|rule| rule["id"] == "updater-cache")
+        .expect("内置规则表里缺少 updater-cache");
+
+    assert_eq!(
+        rule["target"]["kind"], "knownFolder",
+        "updater-cache 应使用已知文件夹目标"
+    );
+    assert_eq!(
+        rule["target"]["folder"], "localAppData",
+        "更新包缓存已迁到 %LOCALAPPDATA%，规则不能还指着 Roaming"
+    );
+    assert_eq!(
+        rule["target"]["relative"],
+        format!("levitaire\\{}", crate::updater::CACHE_SUBDIR),
+        "更新包缓存规则必须与 updater 的落盘目录一致"
+    );
+}
+
 /// 扫出源码里所有 `spawn_blocking(` 的**实参区间**（半开区间）。
 ///
 /// 只断言"出现过 `spawn_blocking`"是不够的：调用写在闭包**外面**、闭包体里另有别的东西，

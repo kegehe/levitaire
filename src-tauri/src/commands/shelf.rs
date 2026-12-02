@@ -38,8 +38,10 @@ pub fn show_file_shelf(
             let inner = win.inner_size().unwrap_or_default();
             let (x, y) =
                 clamp_position_to_workarea(pos.x, pos.y, inner.width as i32, inner.height as i32);
-            win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)))
-                .map_err(|error| error.to_string())?;
+            win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+                x, y,
+            )))
+            .map_err(|error| error.to_string())?;
         }
     }
     win.show().map_err(|error| error.to_string())?;
@@ -116,42 +118,48 @@ pub async fn shelf_list(app: tauri::AppHandle) -> ShelfSnapshot {
 
 /// 条目预览缩略图（data URL）。不可出图 / 文件丢失 / 提取失败一律返回 None，
 /// 前端回落到类型渐变 + 图形芯片，不弹错误。
+///
+/// 整段（存在性检查 + mtime + 缓存查询 + 渲染）都跑在阻塞线程上：引用条目可能指向
+/// 离线的网络盘 / 已拔出的移动盘，`exists()` / `metadata()` 能卡到 SMB 超时（数秒）；
+/// 大视频的 `GetImage` 也要几秒。`media_item` 只做一次短暂的清单加锁拷贝，随后释放，
+/// 所以一个卡住的缩略图请求不会再拖住 `shelf_list` / `shelf_add_paths` / `shelf_remove`。
 #[tauri::command]
-pub async fn shelf_thumbnail(id: String, store: State<'_, ShelfStore>) -> Result<Option<String>, String> {
-    let Some((path, missing, name)) = store.media_item(&id) else {
-        return Ok(None);
-    };
-    if missing {
-        return Ok(None);
-    }
-    let Some(kind) = crate::shelf::thumb::media_kind(&name) else {
-        return Ok(None);
-    };
-    let mtime = std::fs::metadata(&path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let key = format!("{path}|{mtime}");
-    if let Some(cached) = store.thumb_get(&key) {
-        return Ok(cached);
-    }
-    // 解码 / 取封面是同步阻塞调用（大视频的 GetImage 可能要几秒），必须丢进
-    // spawn_blocking 的阻塞线程池，不能占住 tokio 的异步 worker。
-    let rendered = tauri::async_runtime::spawn_blocking(move || {
-        crate::shelf::thumb::render_thumb(std::path::Path::new(&path), kind)
+pub async fn shelf_thumbnail(id: String, app: tauri::AppHandle) -> Result<Option<String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let store = app.state::<ShelfStore>();
+        let Some((path, name)) = store.media_item(&id) else {
+            return Ok(None);
+        };
+        let Some(kind) = crate::shelf::thumb::media_kind(&name) else {
+            return Ok(None);
+        };
+        if !std::path::Path::new(&path).exists() {
+            return Ok(None);
+        }
+        let mtime = std::fs::metadata(&path)
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|duration| duration.as_secs())
+            .unwrap_or(0);
+        let key = format!("{path}|{mtime}");
+        if let Some(cached) = store.thumb_get(&key) {
+            return Ok(cached);
+        }
+        let value = crate::shelf::thumb::render_thumb(std::path::Path::new(&path), kind).ok();
+        store.thumb_store(key, value.clone());
+        Ok(value)
     })
     .await
-    .map_err(|error| format!("缩略图任务失败：{error}"))?;
-    let value = rendered.ok();
-    store.thumb_store(key, value.clone());
-    Ok(value)
+    .map_err(|error| format!("缩略图任务失败：{error}"))?
 }
 
 #[tauri::command]
 pub fn shelf_add_paths(paths: Vec<String>, store: State<'_, ShelfStore>) -> Vec<AddResult> {
-    let paths = paths.iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+    let paths = paths
+        .iter()
+        .map(std::path::PathBuf::from)
+        .collect::<Vec<_>>();
     store.add_paths(&paths)
 }
 

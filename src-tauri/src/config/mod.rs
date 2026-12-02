@@ -80,6 +80,11 @@ pub struct AppConfig {
     /// 加载时自动解密填入 ai.api_key；保存时自动加密填入此字段，清空 ai.api_key
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_encrypted: Option<String>,
+    /// 仅内存标记（不落盘）：本次启动解密 api_key_encrypted 失败。
+    /// 为 true 时保存配置必须保留原加密字段，否则换用户、漫游配置异常、
+    /// 备份还原等临时性解密失败会在启动写盘时把用户 Key 永久抹掉。
+    #[serde(skip)]
+    pub api_key_decrypt_failed: bool,
     /// 截图全局快捷键，如 "Ctrl+Shift+A"；空串表示不启用
     #[serde(default)]
     pub screenshot_hotkey: String,
@@ -346,7 +351,8 @@ fn default_system_cleaner_enabled() -> bool {
 }
 
 fn default_system_cleaner_quarantine_days() -> u32 {
-    7
+    // 与隔离区常量共用同一个值，避免两处各写一个 7 后漂移。
+    crate::disk_cleanup::quarantine::DEFAULT_RETENTION_DAYS
 }
 
 fn default_system_monitor_interval_ms() -> u64 {
@@ -388,6 +394,7 @@ impl Default for AppConfig {
             theme_scheme: default_theme_scheme(),
             orb_icon: default_orb_icon(),
             api_key_encrypted: None,
+            api_key_decrypt_failed: false,
             screenshot_hotkey: String::new(),
             sketch_hotkey: default_sketch_hotkey(),
             sketch_enabled: default_sketch_enabled(),
@@ -462,6 +469,9 @@ pub struct StartupConfig {
 pub struct ConfigManager {
     config: Mutex<AppConfig>,
     config_path: PathBuf,
+    /// 启动时配置文件加载发现的问题。`readonly` 为 true 时拒绝任何写回；
+    /// 「内容损坏、已备份」这类提示不阻止写入。
+    load_error: Option<crate::utils::storage::LoadIssue>,
 }
 
 // Settings commands may arrive concurrently from independent webviews. Serialize
@@ -481,15 +491,56 @@ impl Default for ConfigManager {
 impl ConfigManager {
     /// 创建配置管理器，从文件加载配置，若文件不存在则使用默认值并写入
     pub fn new() -> Self {
-        let config_path = Self::get_config_path();
-        let config = Self::load_config(&config_path);
+        Self::from_path(Self::get_config_path())
+    }
+
+    /// 从指定路径加载；测试也走这里，确保只读状态确实传进管理器。
+    fn from_path(config_path: PathBuf) -> Self {
+        let (config, load_error) = Self::load_config_with_notice(&config_path);
         let manager = Self {
             config: Mutex::new(config),
             config_path,
+            load_error,
         };
-        // 确保配置文件存在
-        let _ = manager.save_config();
+        // 确保配置文件存在。只读时不得写回：原文件可能完好，
+        // 用默认值覆盖会让热键、工具开关、API Key 等设置一次性丢失。
+        if !manager.is_readonly() {
+            let _ = manager.save_config();
+        }
         manager
+    }
+
+    /// 启动时配置文件加载发现的问题（供前端提示）；`None` 表示正常。
+    pub fn load_notice(&self) -> Option<String> {
+        self.load_error.as_ref().map(|issue| issue.message.clone())
+    }
+
+    /// 本次运行是否因配置读取失败而只读。
+    ///
+    /// 只读时内存里是**默认配置**，不代表用户的真实设置。调用方不得拿它做
+    /// 破坏性决策（例如按默认保留期永久删除隔离区内容）。
+    pub fn is_readonly(&self) -> bool {
+        self.load_error
+            .as_ref()
+            .is_some_and(|issue| issue.is_readonly())
+    }
+
+    /// 内存里的配置是否**可信**（就是用户文件里的内容）。
+    ///
+    /// 读取失败（只读）与内容损坏（已备份、本次从默认值开始）都为 `false`：
+    /// 两者都会让内存里变成默认配置，用户原本的保留期等设置已经丢了。调用方
+    /// 不得拿这份默认值做不可逆决策（如按默认 7 天永久删除隔离区内容）。
+    /// 配置文件本来就不存在（首次使用）时为 `true` —— 默认值就是应有的值。
+    pub fn is_reliable(&self) -> bool {
+        self.load_error.is_none()
+    }
+
+    /// 只读模式下拒绝任何写操作，并把原因交给调用方展示给用户。
+    fn ensure_writable(&self) -> Result<(), String> {
+        match &self.load_error {
+            Some(issue) if issue.is_readonly() => Err(issue.message.clone()),
+            _ => Ok(()),
+        }
     }
 
     /// 一次性获取启动时需要的所有配置（减少加锁次数）
@@ -523,59 +574,110 @@ impl ConfigManager {
         app_dir.join("config.json")
     }
 
-    /// 从文件加载配置
+    /// 从文件加载配置（仅测试使用：只关心配置值，不关心只读状态）
     /// 支持旧格式（明文 api_key）自动迁移为加密存储
+    #[cfg(test)]
     fn load_config(path: &Path) -> AppConfig {
-        if path.exists() {
-            match fs::read_to_string(path) {
-                Ok(content) => match serde_json::from_str::<AppConfig>(&content) {
-                    Ok(mut config) => {
-                        // 优先从加密字段解密 API Key
-                        if let Some(ref encrypted_hex) = config.api_key_encrypted {
-                            match crate::utils::crypto::from_hex(encrypted_hex)
-                                .and_then(|bytes| crate::utils::crypto::decrypt(&bytes))
-                                .and_then(|decrypted| {
-                                    String::from_utf8(decrypted)
-                                        .map_err(|e| format!("UTF-8 解码失败: {}", e))
-                                }) {
-                                Ok(api_key) => {
-                                    config.ai.api_key = api_key;
-                                    crate::utils::logger::log("config", "已从加密字段解密 API Key");
-                                }
-                                Err(e) => {
-                                    crate::utils::logger::log(
-                                        "config",
-                                        &format!("解密 API Key 失败: {}", e),
-                                    );
-                                }
-                            }
-                        }
-                        // 兼容旧格式：api_key 明文存储，首次保存后会自动升级为加密格式
-                        crate::utils::logger::log("config", "配置文件加载成功");
-                        return config;
-                    }
-                    Err(e) => {
-                        crate::utils::logger::log(
-                            "config",
-                            &format!("配置文件解析失败: {}, 使用默认配置", e),
-                        );
-                    }
-                },
+        Self::load_config_with_notice(path).0
+    }
+
+    /// 读取配置文件，返回配置与「读取失败、禁止写回」的原因。
+    ///
+    /// - 文件不存在：首次使用，默认配置且可正常写入；
+    /// - 内容损坏（非 UTF-8 或 JSON 解析失败）：把原文件旁置备份后从默认值开始；
+    /// - 读取失败（占用 / 权限 / IO 错误）：原文件可能完好，返回原因并进入只读，
+    ///   后续任何保存都会被 [`Self::save_config`] 拒绝。
+    fn load_config_with_notice(
+        path: &Path,
+    ) -> (AppConfig, Option<crate::utils::storage::LoadIssue>) {
+        let content = match crate::utils::storage::read_file(path, "配置文件") {
+            crate::utils::storage::ReadFile::Missing => {
+                crate::utils::logger::log("config", "配置文件不存在，使用默认配置");
+                return (AppConfig::default(), None);
+            }
+            crate::utils::storage::ReadFile::Failed { message } => {
+                return (
+                    AppConfig::default(),
+                    Some(crate::utils::storage::LoadIssue::readonly(message)),
+                );
+            }
+            crate::utils::storage::ReadFile::Corrupt => {
+                return Self::corrupt_fallback(path, "配置文件不是合法 UTF-8");
+            }
+            crate::utils::storage::ReadFile::Read(content) => content,
+        };
+
+        let mut config = match serde_json::from_str::<AppConfig>(&content) {
+            Ok(config) => config,
+            Err(e) => {
+                return Self::corrupt_fallback(path, &format!("配置文件解析失败: {}", e));
+            }
+        };
+
+        // 优先从加密字段解密 API Key
+        if let Some(ref encrypted_hex) = config.api_key_encrypted {
+            match crate::utils::crypto::from_hex(encrypted_hex)
+                .and_then(|bytes| crate::utils::crypto::decrypt(&bytes))
+                .and_then(|decrypted| {
+                    String::from_utf8(decrypted).map_err(|e| format!("UTF-8 解码失败: {}", e))
+                }) {
+                Ok(api_key) => {
+                    config.ai.api_key = api_key;
+                    config.api_key_decrypt_failed = false;
+                    crate::utils::logger::log("config", "已从加密字段解密 API Key");
+                }
                 Err(e) => {
+                    // 解密失败可能只是环境暂时不匹配（换用户、漫游、
+                    // 备份还原），保留密文字段等待下次启动重试
+                    config.api_key_decrypt_failed = true;
                     crate::utils::logger::log(
                         "config",
-                        &format!("配置文件读取失败: {}, 使用默认配置", e),
+                        &format!("解密 API Key 失败: {}, 保留原加密字段", e),
                     );
                 }
             }
         }
-        crate::utils::logger::log("config", "使用默认配置");
-        AppConfig::default()
+        // 兼容旧格式：api_key 明文存储，首次保存后会自动升级为加密格式
+        crate::utils::logger::log("config", "配置文件加载成功");
+        (config, None)
+    }
+
+    /// 内容损坏时先把原文件旁置备份，再从默认配置开始。
+    /// 备份失败时原文件仍占着原路径，必须改为只读并返回原因。
+    fn corrupt_fallback(
+        path: &Path,
+        detail: &str,
+    ) -> (AppConfig, Option<crate::utils::storage::LoadIssue>) {
+        match crate::utils::storage::backup_corrupt_file(path, "配置文件") {
+            Ok(backup) => {
+                crate::utils::logger::log(
+                    "config",
+                    &format!("{detail}，已备份为 {}，使用默认配置", backup.display()),
+                );
+                let backup_name = backup
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| backup.display().to_string());
+                (
+                    AppConfig::default(),
+                    Some(crate::utils::storage::LoadIssue::info(format!(
+                        "配置文件内容损坏，已备份为 {backup_name}，本次已恢复默认设置；请重新检查快捷键、工具开关等设置"
+                    ))),
+                )
+            }
+            Err(message) => (
+                AppConfig::default(),
+                Some(crate::utils::storage::LoadIssue::readonly(message)),
+            ),
+        }
     }
 
     /// 保存配置到文件（在锁内克隆数据，释放锁后再做序列化和 IO，避免持锁阻塞）
     /// 自动将 api_key 明文加密后存储，内存中保留明文供运行时使用
     fn save_config(&self) -> Result<(), String> {
+        // 启动时没读出来的配置不允许写回：内存里是默认值，写回就等于
+        // 用默认设置覆盖用户原有文件。
+        self.ensure_writable()?;
         let _save_guard = config_save_lock()
             .lock()
             .map_err(|e| format!("获取配置保存锁失败: {}", e))?;
@@ -585,9 +687,16 @@ impl ConfigManager {
             .map_err(|e| format!("获取配置锁失败: {}", e))?
             .clone();
 
+        // 本次是否写入了新的密文（用户填了非空 Key）。落盘成功后要同步复位
+        // 内存里的解密失败标记，否则同一次会话里后续的清空操作会被误判。
+        let mut wrote_new_key = false;
         if config_to_save.ai.api_key.is_empty() {
-            // 用户清空了 API Key：同时清除加密字段，防止重启后旧 Key 恢复
-            config_to_save.api_key_encrypted = None;
+            // 用户清空了 API Key：同时清除加密字段，防止重启后旧 Key 恢复。
+            // 但本次启动解密失败时内存里本就没有明文，不能据此判定用户要清空，
+            // 否则一次临时性失败就会永久丢失 Key。
+            if !config_to_save.api_key_decrypt_failed {
+                config_to_save.api_key_encrypted = None;
+            }
         } else {
             // 将 api_key 加密存储到 api_key_encrypted 字段
             let encrypted = crate::utils::crypto::encrypt(config_to_save.ai.api_key.as_bytes())
@@ -596,6 +705,9 @@ impl ConfigManager {
                     format!("API Key 加密失败，配置未保存: {}", e)
                 })?;
             config_to_save.api_key_encrypted = Some(crate::utils::crypto::to_hex(&encrypted));
+            // 已写入新密文，解密失败标记随之失效
+            config_to_save.api_key_decrypt_failed = false;
+            wrote_new_key = true;
             crate::utils::logger::log("config", "API Key 已加密存储");
             // 加密成功后清空明文 api_key（文件中不保存明文）
             config_to_save.ai.api_key = String::new();
@@ -610,6 +722,14 @@ impl ConfigManager {
         if let Err(e) = fs::rename(&temp_path, &self.config_path) {
             let _ = fs::remove_file(&temp_path);
             return Err(format!("替换配置文件失败: {}", e));
+        }
+        if wrote_new_key {
+            // 新密文已落盘，内存中的「启动时解密失败」标记必须一起复位：
+            // 它只对旧密文成立，否则用户随后清空 Key 时会被误判成
+            // 「解密失败、不能清」，旧 Key 重启后又会被恢复。
+            if let Ok(mut config) = self.config.lock() {
+                config.api_key_decrypt_failed = false;
+            }
         }
         crate::utils::logger::log("config", "配置文件保存成功");
         Ok(())
@@ -1852,8 +1972,117 @@ fn build_auto_start_value(exe_path: &[u16]) -> Vec<u16> {
     data
 }
 
-/// 查询开机自启动状态
-pub fn get_auto_start() -> bool {
+/// 开机自启动状态
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct AutoStartStatus {
+    /// 自启动项存在且指向当前程序（不校验系统的「启动应用」禁用位）
+    pub enabled: bool,
+    /// 自启动项存在但指向其他路径（程序被移动/旧版本残留），实际不会生效
+    pub stale: bool,
+}
+
+/// 从注册表 Run 值中解析出可执行文件路径
+///
+/// 返回值第二项表示整条内容是否被双引号包裹：
+/// - `"C:\path\app.exe" --arg`：引号只包路径，解析结果可直接比较；
+/// - `"C:\path\app.exe --arg"`：引号包住整条命令行，Windows 会把引号内
+///   整串当成可执行文件名，实际无法启动，必须判为失效；
+/// - 未加引号：保留完整文本，由调用方按“路径 + 参数”兜底匹配。
+fn parse_auto_start_path(raw: &[u16]) -> (String, bool) {
+    let text = String::from_utf16_lossy(raw);
+    let text = text.trim_matches(|c: char| c == '\0' || c.is_whitespace());
+    if let Some(rest) = text.strip_prefix('"') {
+        return match rest.find('"') {
+            Some(end) => (rest[..end].to_string(), true),
+            // 引号未闭合：Windows 会把引号后的整段剩余内容当成一个文件名，
+            // 因此保留剩余内容做精确比较（若后面还跟参数，自然匹配不上）
+            None => (rest.to_string(), true),
+        };
+    }
+    (text.to_string(), false)
+}
+
+/// 展开路径中的 `%VAR%` 环境变量（Windows 变量名不区分大小写）
+///
+/// 程序自己写入的始终是绝对路径；这里兼容旧安装器或第三方工具写入的
+/// `%LOCALAPPDATA%\...` 形式。未定义的变量保持原样，与系统
+/// `ExpandEnvironmentStrings` 的行为一致。
+fn expand_auto_start_env(value: &str) -> String {
+    let mut expanded = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(start) = rest.find('%') {
+        expanded.push_str(&rest[..start]);
+        let after_start = &rest[start + 1..];
+        match after_start.find('%') {
+            Some(end) if end > 0 => {
+                let name = &after_start[..end];
+                match std::env::var(name) {
+                    Ok(var) => expanded.push_str(&var),
+                    Err(_) => {
+                        expanded.push('%');
+                        expanded.push_str(name);
+                        expanded.push('%');
+                    }
+                }
+                rest = &after_start[end + 1..];
+            }
+            // 空变量名（"%%"）：系统输出一个 '%' 并从第二个 % 继续扫描
+            Some(_) => {
+                expanded.push('%');
+                rest = after_start;
+            }
+            None => {
+                expanded.push_str(&rest[start..]);
+                rest = "";
+            }
+        }
+    }
+    expanded.push_str(rest);
+    expanded
+}
+
+/// 判断注册表值是否指向当前可执行文件（Windows 路径不区分大小写）
+fn auto_start_path_matches_exe(registered: &str, quoted: bool, exe_path: &[u16]) -> bool {
+    if registered.is_empty() {
+        return false;
+    }
+    let current = String::from_utf16_lossy(exe_path).to_lowercase();
+    let registered = registered.to_lowercase();
+    if registered == current {
+        return true;
+    }
+    if quoted {
+        // 引号包裹时内容必须是完整路径本身，不能把参数也算进去
+        return false;
+    }
+    // 未加引号且后跟命令行参数时，整串不会相等；仅当剩余部分以空白开头
+    // （即 current 是完整的可执行文件路径）才算匹配，避免 app.exe.bak 之类误判
+    registered
+        .strip_prefix(current.as_str())
+        .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+}
+
+/// 根据注册表值的类型与内容判断是否指向当前程序
+///
+/// Windows 登录时只展开 `REG_EXPAND_SZ` 中的环境变量，`REG_SZ` 按字面量
+/// 执行；因此这里也只对 `REG_EXPAND_SZ` 做展开，否则会把实际启动失败的
+/// 字面量 `%LOCALAPPDATA%\...` 误判成已开启。
+fn auto_start_value_points_to_exe(
+    raw: &[u16],
+    data_type: REG_VALUE_TYPE,
+    exe_path: &[u16],
+) -> bool {
+    let (registered, quoted) = parse_auto_start_path(raw);
+    let registered = if data_type == REG_EXPAND_SZ {
+        expand_auto_start_env(&registered)
+    } else {
+        registered
+    };
+    auto_start_path_matches_exe(&registered, quoted, exe_path)
+}
+
+/// 读取注册表 Run 值（UTF-16）及其类型，不存在或读取失败时返回 None
+fn read_auto_start_value() -> Option<(Vec<u16>, REG_VALUE_TYPE)> {
     let key_path = to_pcwstr(REG_RUN_PATH);
     let value_name = to_pcwstr(REG_VALUE_NAME_STR);
     unsafe {
@@ -1866,29 +2095,68 @@ pub fn get_auto_start() -> bool {
             &mut hkey,
         );
         if result != ERROR_SUCCESS {
-            return false;
+            return None;
         }
 
         let mut data_type = REG_VALUE_TYPE(0);
-        // 缓冲需容纳加双引号后的路径：最长 exe 路径(520 字符) + 2 个引号，取 2048 字节留足余量
-        let mut data_buf = [0u8; 2048];
-        let mut data_size = data_buf.len() as u32;
+        // 缓冲需容纳加双引号后的路径：最长 exe 路径(520 字符) + 2 个引号，
+        // 取 1024 个 u16（2048 字节）留足余量。直接用 u16 数组而非 u8 数组，
+        // 保证后续按 UTF-16 切片读取时内存对齐
+        let mut data_buf = [0u16; 1024];
+        let mut data_size = std::mem::size_of_val(&data_buf) as u32;
 
         let result = RegQueryValueExW(
             hkey,
             windows::core::PCWSTR(value_name.as_ptr()),
             None,
             Some(&mut data_type),
-            Some(data_buf.as_mut_ptr()),
+            // 注册表 API 要求按字节传入缓冲指针与长度
+            Some(data_buf.as_mut_ptr() as *mut u8),
             Some(&mut data_size),
         );
         let _ = RegCloseKey(hkey);
-        result == ERROR_SUCCESS && data_size > 0
+        if result != ERROR_SUCCESS || data_size < 2 {
+            return None;
+        }
+        // REG_SZ / REG_EXPAND_SZ 均为 UTF-16；其他类型（如 REG_BINARY）无法代表路径
+        if data_type != REG_SZ && data_type != REG_EXPAND_SZ {
+            return None;
+        }
+
+        // data_size 为写入的字节数；成功时不会超过缓冲容量，这里仍做一次
+        // 上限收敛，避免极端情况下切片越界触发 panic
+        let len = ((data_size as usize) / 2).min(data_buf.len());
+        Some((data_buf[..len].to_vec(), data_type))
+    }
+}
+
+/// 查询开机自启动状态
+///
+/// 仅有注册表项还不够：程序移动目录或旧版本卸载残留时，值可能指向已删除的
+/// exe，此时必须返回 enabled=false，并标记 stale 供前端提示用户重新开启。
+pub fn get_auto_start() -> AutoStartStatus {
+    let Some((raw, data_type)) = read_auto_start_value() else {
+        return AutoStartStatus {
+            enabled: false,
+            stale: false,
+        };
+    };
+    let enabled = match get_exe_path_wide() {
+        Ok(exe_path) => auto_start_value_points_to_exe(&raw, data_type, &exe_path),
+        // 拿不到当前路径时无法判定，按已开启处理，避免误报失效
+        Err(_) => true,
+    };
+    AutoStartStatus {
+        enabled,
+        stale: !enabled,
     }
 }
 
 /// 设置开机自启动
 pub fn set_auto_start(enable: bool) -> Result<(), String> {
+    // 先取当前 exe 路径再打开注册表键：取路径失败时直接返回，
+    // 避免已打开的 HKEY 漏掉 RegCloseKey
+    let exe_path = enable.then(|| get_exe_path_wide()).transpose()?;
     let key_path = to_pcwstr(REG_RUN_PATH);
     let value_name = to_pcwstr(REG_VALUE_NAME_STR);
     unsafe {
@@ -1904,8 +2172,7 @@ pub fn set_auto_start(enable: bool) -> Result<(), String> {
             return Err(format!("打开注册表键失败: {:?}", result));
         }
 
-        if enable {
-            let exe_path = get_exe_path_wide()?;
+        if let Some(exe_path) = exe_path {
             // 双引号包裹完整路径，避免安装目录含空格时注册表 Run 键启动失败；
             // 末尾补 NUL 以满足 REG_SZ 的字符串结束约定
             let value_data = build_auto_start_value(&exe_path);
@@ -1993,6 +2260,160 @@ mod tests {
     }
 
     #[test]
+    fn test_auto_start_path_matches_exe() {
+        let exe: Vec<u16> = "C:\\Program Files\\Levitaire\\levitaire.exe"
+            .encode_utf16()
+            .collect();
+        let (registered, quoted) = parse_auto_start_path(&build_auto_start_value(&exe));
+        assert!(auto_start_path_matches_exe(&registered, quoted, &exe));
+
+        // Windows 路径大小写不敏感
+        assert!(auto_start_path_matches_exe(
+            "c:\\program files\\levitaire\\LEVITAIRE.EXE",
+            false,
+            &exe
+        ));
+
+        // 未加引号且带命令行参数
+        assert!(auto_start_path_matches_exe(
+            "C:\\Program Files\\Levitaire\\levitaire.exe --minimized",
+            false,
+            &exe
+        ));
+
+        // 引号只包路径、参数在引号外：有效
+        assert!(auto_start_path_matches_exe(
+            "C:\\Program Files\\Levitaire\\levitaire.exe",
+            true,
+            &exe
+        ));
+
+        // 引号包住“路径 + 参数”：Windows 会把整串当作文件名，实际无法启动
+        assert!(!auto_start_path_matches_exe(
+            "C:\\Program Files\\Levitaire\\levitaire.exe --minimized",
+            true,
+            &exe
+        ));
+
+        // 旧目录残留路径不应视为已启用
+        assert!(!auto_start_path_matches_exe(
+            "D:\\Old\\Levitaire\\levitaire.exe",
+            false,
+            &exe
+        ));
+        // 仅前缀相同但并非同一文件
+        assert!(!auto_start_path_matches_exe(
+            "C:\\Program Files\\Levitaire\\levitaire.exe.bak",
+            false,
+            &exe
+        ));
+        // 空值
+        assert!(!auto_start_path_matches_exe("", false, &exe));
+    }
+
+    #[test]
+    fn test_parse_auto_start_path() {
+        let raw: Vec<u16> = "\"C:\\App\\app.exe\"\0".encode_utf16().collect();
+        assert_eq!(
+            parse_auto_start_path(&raw),
+            ("C:\\App\\app.exe".to_string(), true)
+        );
+        let raw: Vec<u16> = "  C:\\App\\app.exe  \0".encode_utf16().collect();
+        assert_eq!(
+            parse_auto_start_path(&raw),
+            ("C:\\App\\app.exe".to_string(), false)
+        );
+        // 引号未闭合：Windows 把引号后整段内容当成文件名，因此保留原文比较
+        let raw: Vec<u16> = "\"C:\\App\\app.exe".encode_utf16().collect();
+        assert_eq!(
+            parse_auto_start_path(&raw),
+            ("C:\\App\\app.exe".to_string(), true)
+        );
+        // 未闭合引号 + 参数：整段都会变成文件名，匹配时自然失败
+        let raw: Vec<u16> = "\"C:\\App\\app.exe --minimized".encode_utf16().collect();
+        assert_eq!(
+            parse_auto_start_path(&raw),
+            ("C:\\App\\app.exe --minimized".to_string(), true)
+        );
+
+        // 引号只包路径、参数在引号外：解析结果应只含路径（防止误用 rfind）
+        let raw: Vec<u16> = "\"C:\\App\\app.exe\" --minimized".encode_utf16().collect();
+        assert_eq!(
+            parse_auto_start_path(&raw),
+            ("C:\\App\\app.exe".to_string(), true)
+        );
+
+        // 参数自身带引号时也只能取第一对引号内的路径（防止误用 rfind）
+        let raw: Vec<u16> = "\"C:\\App\\app.exe\" \"--minimized\""
+            .encode_utf16()
+            .collect();
+        assert_eq!(
+            parse_auto_start_path(&raw),
+            ("C:\\App\\app.exe".to_string(), true)
+        );
+
+        // 引号包住“路径 + 参数”：整串都会被当成文件名
+        let raw: Vec<u16> = "\"C:\\App\\app.exe --minimized\"".encode_utf16().collect();
+        assert_eq!(
+            parse_auto_start_path(&raw),
+            ("C:\\App\\app.exe --minimized".to_string(), true)
+        );
+    }
+
+    #[test]
+    fn test_auto_start_value_points_to_exe_respects_value_type() {
+        let wide = |s: &str| s.encode_utf16().collect::<Vec<u16>>();
+
+        let exe_path = std::env::var("SystemRoot").unwrap() + "\\levitaire.exe";
+        let exe: Vec<u16> = exe_path.encode_utf16().collect();
+
+        // 程序自己写入的是 REG_SZ 绝对路径，必须能匹配（否则所有用户都会看到失效提示）
+        let raw = wide(&format!("\"{}\"", exe_path));
+        assert!(auto_start_value_points_to_exe(&raw, REG_SZ, &exe));
+
+        // REG_SZ 按字面量执行，不展开 %VAR%：即使展开后与当前路径一致也应判失效
+        let raw = wide("\"%SystemRoot%\\levitaire.exe\"");
+        assert!(!auto_start_value_points_to_exe(&raw, REG_SZ, &exe));
+
+        // REG_EXPAND_SZ 会被系统展开，应能正确匹配
+        assert!(auto_start_value_points_to_exe(&raw, REG_EXPAND_SZ, &exe));
+
+        // 未定义变量展开后仍是字面量，判为失效
+        let raw = wide("\"%LEVITAIRE_UNDEFINED_VAR%\\levitaire.exe\"");
+        assert!(!auto_start_value_points_to_exe(&raw, REG_EXPAND_SZ, &exe));
+    }
+
+    #[test]
+    fn test_expand_auto_start_env() {
+        // 已定义变量被展开（Windows 变量名不区分大小写）
+        let expanded = expand_auto_start_env("%SystemRoot%\\System32\\cmd.exe");
+        let system_root = std::env::var("SystemRoot").unwrap();
+        assert_eq!(expanded, format!("{}\\System32\\cmd.exe", system_root));
+        assert_eq!(
+            expand_auto_start_env("%systemroot%\\System32\\cmd.exe"),
+            format!("{}\\System32\\cmd.exe", system_root)
+        );
+
+        // 未定义变量保持原样（与系统行为一致，最终比较会判为失效）
+        assert_eq!(
+            expand_auto_start_env("%LEVITAIRE_UNDEFINED_VAR%\\app.exe"),
+            "%LEVITAIRE_UNDEFINED_VAR%\\app.exe"
+        );
+        // 无百分号时原样返回
+        assert_eq!(
+            expand_auto_start_env("C:\\App\\app.exe"),
+            "C:\\App\\app.exe"
+        );
+        // 成对字面量百分号不丢字符（"%%" 输出一个 '%'，后半段按原文继续）
+        assert_eq!(expand_auto_start_env("100%%done"), "100%%done");
+        // 空变量名后紧跟真实变量：与系统一致，先输出 '%' 再继续展开
+        assert_eq!(
+            expand_auto_start_env("%%SystemRoot%\\levitaire.exe"),
+            format!("%{}\\levitaire.exe", system_root)
+        );
+    }
+
+    #[test]
     fn test_ai_config_default() {
         let config = AiConfig::default();
         assert!(config.api_key.is_empty());
@@ -2046,6 +2467,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: tmp.join("config.json"),
+            load_error: None,
         };
 
         // 默认启用（与 registry 的 defaultEnabled 一致）
@@ -2120,6 +2542,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path,
+            load_error: None,
         };
 
         assert!(manager.update_orb_icon("invalid".to_string()).is_err());
@@ -2151,6 +2574,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         // 设置 API Key 并保存
@@ -2184,6 +2608,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// 测试解密失败时保存配置不会抹掉原加密字段
+    #[test]
+    fn test_config_load_decrypt_failure_keeps_encrypted_field() {
+        let tmp = std::env::temp_dir().join(format!("levitaire_test_keep_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let config_path = tmp.join("config.json");
+
+        // 无法解密的密文（结构合法但 DPAPI 解密必然失败）
+        let broken_hex = "deadbeef";
+        let json = format!(
+            r#"{{"ai":{{"api_key":"","base_url":"https://api.anthropic.com","model":"claude-3","api_type":"anthropic"}},"api_key_encrypted":"{}"}}"#,
+            broken_hex
+        );
+        std::fs::write(&config_path, json).unwrap();
+
+        let loaded = ConfigManager::load_config(&config_path);
+        assert!(loaded.api_key_decrypt_failed, "解密失败应置位内存标记");
+        assert!(loaded.ai.api_key.is_empty());
+
+        // 模拟启动时的无条件保存
+        let manager = ConfigManager {
+            config: Mutex::new(loaded),
+            config_path: config_path.clone(),
+            load_error: None,
+        };
+        manager.save_config().unwrap();
+
+        let file_content = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            file_content.contains(broken_hex),
+            "解密失败后保存不得删除 api_key_encrypted，实际内容: {}",
+            file_content
+        );
+        assert!(
+            !file_content.contains("api_key_decrypt_failed"),
+            "内存标记不得落盘，实际内容: {}",
+            file_content
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 测试解密失败后用户重新填写 Key：新密文覆盖旧值且标记复位
+    #[test]
+    fn test_config_decrypt_failure_then_new_key_overwrites() {
+        let tmp = std::env::temp_dir().join(format!("levitaire_test_rekey_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let config_path = tmp.join("config.json");
+
+        let json = r#"{"ai":{"api_key":"","base_url":"https://api.anthropic.com","model":"claude-3","api_type":"anthropic"},"api_key_encrypted":"deadbeef"}"#;
+        std::fs::write(&config_path, json).unwrap();
+
+        let manager = ConfigManager {
+            config: Mutex::new(ConfigManager::load_config(&config_path)),
+            config_path: config_path.clone(),
+            load_error: None,
+        };
+        manager
+            .update_ai_config(AiConfig {
+                api_key: "sk-new-key".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let loaded = ConfigManager::load_config(&config_path);
+        assert!(!loaded.api_key_decrypt_failed);
+        assert_eq!(loaded.ai.api_key, "sk-new-key");
+
+        let file_content = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!file_content.contains("deadbeef"), "旧密文应被新密文覆盖");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 测试解密失败后重填 Key、随后又清空：内存标记必须已复位，清空要真正落盘
+    #[test]
+    fn test_config_decrypt_failure_rekey_then_clear_removes_encrypted() {
+        let tmp =
+            std::env::temp_dir().join(format!("levitaire_test_rekey_clear_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp);
+        let config_path = tmp.join("config.json");
+
+        let json = r#"{"ai":{"api_key":"","base_url":"https://api.anthropic.com","model":"claude-3","api_type":"anthropic"},"api_key_encrypted":"deadbeef"}"#;
+        std::fs::write(&config_path, json).unwrap();
+
+        let manager = ConfigManager {
+            config: Mutex::new(ConfigManager::load_config(&config_path)),
+            config_path: config_path.clone(),
+            load_error: None,
+        };
+        manager
+            .update_ai_config(AiConfig {
+                api_key: "sk-new-key".to_string(),
+                ..Default::default()
+            })
+            .unwrap();
+        manager
+            .update_ai_config(AiConfig {
+                api_key: String::new(),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let file_content = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            !file_content.contains("api_key_encrypted"),
+            "重填后再清空必须删除加密字段，实际内容: {file_content}"
+        );
+        let loaded = ConfigManager::load_config(&config_path);
+        assert!(loaded.ai.api_key.is_empty());
+        assert!(!loaded.api_key_decrypt_failed);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     /// 测试清空 API Key 时加密字段也被清除
     #[test]
     fn test_config_manager_clear_key_removes_encrypted() {
@@ -2194,6 +2733,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         // 先保存一个有 Key 的配置
@@ -2256,6 +2796,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         manager.update_md5_length("16".to_string()).unwrap();
@@ -2305,6 +2846,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         manager
@@ -2358,6 +2900,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         let opts = vec!["clear-spaces".to_string(), "clear-chinese".to_string()];
@@ -2410,6 +2953,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         let payload = r#"{"rate":"fast","voiceId":"v1","volume":1.0}"#.to_string();
@@ -2462,6 +3006,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         manager.update_search_engine("google".to_string()).unwrap();
@@ -2516,6 +3061,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         // 未记忆时返回 None
@@ -2568,6 +3114,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         // 未记忆时清除不应报错
@@ -2656,6 +3203,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         // 脏值不应被写入字段本身，落库的是 standard
@@ -2693,6 +3241,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         manager.update_quick_input_sound_volume(999).unwrap();
@@ -2719,6 +3268,7 @@ mod tests {
         let manager = ConfigManager {
             config: Mutex::new(AppConfig::default()),
             config_path: config_path.clone(),
+            load_error: None,
         };
 
         assert!(!manager.get_quick_input_sound_enabled().unwrap());
@@ -2728,6 +3278,141 @@ mod tests {
         manager.update_quick_input_sound_enabled(false).unwrap();
         assert!(!manager.get_quick_input_sound_enabled().unwrap());
         assert!(manager.get_quick_input_sound_style().is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 配置内容损坏时必须先旁置备份原文件，再用默认配置启动。
+    #[test]
+    fn test_corrupt_config_is_backed_up_before_writing_defaults() {
+        let tmp =
+            std::env::temp_dir().join(format!("levitaire_test_corrupt_{}", std::process::id()));
+        // 同名目录可能残留自上次运行（PID 会复用），先清空再断言备份数量。
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let config_path = tmp.join("config.json");
+        let original = "{ this is not valid json";
+        std::fs::write(&config_path, original).unwrap();
+
+        let manager = ConfigManager::from_path(config_path.clone());
+        let notice = manager.load_notice().expect("损坏备份后必须提示用户");
+        assert!(notice.contains("已备份"), "提示应说明已备份: {notice}");
+        assert!(
+            !manager
+                .load_error
+                .as_ref()
+                .expect("应有加载结论")
+                .is_readonly(),
+            "备份成功后应允许继续写入"
+        );
+        assert!(
+            !manager.is_reliable(),
+            "从默认值重建的配置不代表用户设置，不能用来做不可逆决策"
+        );
+
+        // 原内容必须留在备份里，新文件是默认配置。
+        let backups: Vec<_> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.starts_with("config.json.bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "应生成且仅生成一份备份");
+        assert_eq!(
+            std::fs::read_to_string(tmp.join(&backups[0])).unwrap(),
+            original,
+            "备份必须保留原文件内容"
+        );
+        let reloaded = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            serde_json::from_str::<AppConfig>(&reloaded).is_ok(),
+            "原路径应写入合法默认配置"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 首次使用（文件不存在）与正常加载的配置都应可信、可写：
+    /// 此时默认值就是应有的值，只读/损坏才有问题。
+    #[test]
+    fn test_healthy_or_missing_config_is_reliable() {
+        let tmp =
+            std::env::temp_dir().join(format!("levitaire_test_reliable_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let config_path = tmp.join("config.json");
+
+        // 第一次启动：文件不存在，写入默认配置。
+        let manager = ConfigManager::from_path(config_path.clone());
+        assert!(manager.is_reliable());
+        assert!(!manager.is_readonly());
+
+        // 再次启动：读到正常文件，同样可信。
+        let manager = ConfigManager::from_path(config_path);
+        assert!(manager.is_reliable());
+        assert!(!manager.is_readonly());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 配置读不出来时进入只读：不得用默认值覆盖原文件，任何保存都要报错。
+    #[test]
+    fn test_unreadable_config_enters_read_only() {
+        let tmp =
+            std::env::temp_dir().join(format!("levitaire_test_readonly_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        // 用目录占位模拟「文件在、但读取失败」。
+        let config_path = tmp.join("config.json");
+        std::fs::create_dir_all(&config_path).unwrap();
+
+        let manager = ConfigManager::from_path(config_path.clone());
+        assert!(manager.load_notice().is_some(), "读取失败必须报告原因");
+        assert!(manager.save_config().is_err(), "只读模式必须拒绝保存");
+        assert!(
+            manager.update_orb_icon("rocket".to_string()).is_err(),
+            "只读模式必须拒绝修改"
+        );
+        assert!(config_path.is_dir(), "原路径不得被默认配置覆盖");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 复现验收场景：配置文件被独占锁住时启动，原文件内容必须原样保留。
+    #[cfg(windows)]
+    #[test]
+    fn test_locked_config_is_left_untouched() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let tmp =
+            std::env::temp_dir().join(format!("levitaire_test_locked_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let config_path = tmp.join("config.json");
+        let original = AppConfig::default();
+        std::fs::write(
+            &config_path,
+            serde_json::to_string_pretty(&original).unwrap(),
+        )
+        .unwrap();
+
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&config_path)
+            .unwrap();
+
+        let manager = ConfigManager::from_path(config_path.clone());
+        assert!(manager.load_notice().is_some(), "被占用时必须报告原因");
+        assert!(manager.save_config().is_err(), "被占用时必须拒绝写回");
+
+        drop(lock);
+        let after = std::fs::read_to_string(&config_path).unwrap();
+        assert_eq!(
+            serde_json::to_string_pretty(&original).unwrap(),
+            after,
+            "原配置文件不得被默认值覆盖"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

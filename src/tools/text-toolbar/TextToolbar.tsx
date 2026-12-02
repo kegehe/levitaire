@@ -69,6 +69,29 @@ function isUnicodeEscaped(str: string): boolean {
   return /\\u\{[0-9a-fA-F]{1,6}\}|\\u[0-9a-fA-F]{4}|\bU\+[0-9a-fA-F]{4,6}/.test(str);
 }
 
+/**
+ * 将 data URL 转为 Blob。
+ * 不用 fetch(dataUrl)：打包版 CSP 的 connect-src 不含 data:，会被拦截导致复制失败。
+ */
+function dataUrlToBlob(dataUrl: string): Blob {
+  const comma = dataUrl.indexOf(",");
+  if (!dataUrl.startsWith("data:") || comma < 0) {
+    throw new Error("无效的 data URL");
+  }
+  const meta = dataUrl.slice(0, comma);
+  const payload = dataUrl.slice(comma + 1);
+  const mime = /^data:([^;,]+)/.exec(meta)?.[1] ?? "application/octet-stream";
+  if (!/;base64$/i.test(meta)) {
+    return new Blob([decodeURIComponent(payload)], { type: mime });
+  }
+  const binary = atob(payload);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
+}
+
 /** 将 invoke 抛出的错误规整为可展示的字符串 */
 function toErrorMessage(err: unknown, fallback: string): string {
   return err instanceof Error ? err.message : typeof err === "string" ? err : fallback;
@@ -1161,8 +1184,7 @@ function FloatingToolbar() {
               aria-label="复制"
               onClick={async () => {
                 try {
-                  const resp = await fetch(qrCodeDataUrl);
-                  const blob = await resp.blob();
+                  const blob = dataUrlToBlob(qrCodeDataUrl);
                   if (navigator.clipboard && typeof ClipboardItem !== "undefined") {
                     await navigator.clipboard.write([new ClipboardItem({ "image/png": blob })]);
                     hideToolbar();

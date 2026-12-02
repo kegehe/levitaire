@@ -63,6 +63,20 @@ describe("TimerTool 秒表页签", () => {
     }));
   });
 
+  it("后端报告计时器数据只读时，窗口内给出常驻提示", async () => {
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_timers") return Promise.resolve({ timers: [] });
+      if (command === "get_timer_lunar_enabled") return Promise.resolve(true);
+      if (command === "get_timer_storage_notice")
+        return Promise.resolve("计时器文件读取失败（被占用），本次运行不会保存任何修改");
+      return Promise.resolve(undefined);
+    });
+    render(<TimerTool />);
+
+    // 只读提示与操作失败提示分开存放：前者常驻，不会随 errorNotice 的倒计时消失。
+    expect(await screen.findByRole("alert")).toHaveTextContent("计时器文件读取失败");
+  });
+
   it("renders elapsed time and lap rows from the payload", async () => {
     mockInvoke.mockImplementation((command) => {
       if (command === "get_timers") return Promise.resolve({ timers: [baseStopwatch] });
@@ -833,30 +847,6 @@ describe("TimerTool 倒计时自定义预设", () => {
     fireEvent.click(screen.getByRole("button", { name: "25分" }));
     expect((screen.getByLabelText("自定义分钟数") as HTMLInputElement).value).toBe("25");
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("set_timer_duration", { id: "timer-1", seconds: 1500 }));
-  });
-});
-
-describe("world clock preferences", () => {
-  beforeEach(() => localStorage.clear());
-
-  it("uses bounded defaults when no preference is stored", () => {
-    expect(localStorage.getItem("levitaire-world-clocks")).toBeNull();
-  });
-
-  it("can persist a selected timezone list", () => {
-    const zones = ["Asia/Shanghai", "Europe/London", "America/New_York"];
-    localStorage.setItem("levitaire-world-clocks", JSON.stringify(zones));
-    expect(JSON.parse(localStorage.getItem("levitaire-world-clocks") ?? "[]")).toEqual(zones);
-  });
-
-  it("formats a timezone without relying on the local timezone", () => {
-    const value = new Intl.DateTimeFormat("en-US", {
-      timeZone: "Asia/Shanghai",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(new Date("2026-01-01T00:00:00Z"));
-    expect(value).toMatch(/^08:00/);
   });
 });
 

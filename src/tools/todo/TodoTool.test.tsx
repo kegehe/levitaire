@@ -61,6 +61,22 @@ describe("TodoTool", () => {
     expect(screen.getByLabelText("任务优先级")).toBeInTheDocument();
   });
 
+  it("后端报告数据文件只读时，窗口内给出常驻提示", async () => {
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_todos") return Promise.resolve([]);
+      if (command === "get_todo_storage_notice")
+        return Promise.resolve("待办文件读取失败（被占用），本次运行不会保存任何修改");
+      return Promise.resolve(undefined);
+    });
+    render(<TodoTool />);
+
+    // 只读提示必须走常驻的 alert（不跟操作提示一起自动消失），
+    // 也不能有关闭按钮：本场会话的写回闸门不会自己恢复。
+    const notice = await screen.findByRole("alert");
+    expect(notice).toHaveTextContent(/待办文件读取失败/);
+    expect(within(notice).queryByRole("button", { name: "关闭提示" })).not.toBeInTheDocument();
+  });
+
   it("sets a reminder with a quick time shortcut", () => {
     render(<TodoTool />);
     fireEvent.click(screen.getByRole("button", { name: "更多任务选项" }));
@@ -219,6 +235,27 @@ describe("TodoTool", () => {
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("update_todo", expect.objectContaining({
       input: expect.objectContaining({ listId: "" }),
+    })));
+  });
+
+  it("clears due and remind times from the edit panel", async () => {
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_todos") {
+        return Promise.resolve([{ ...item, dueAt: "2026-09-01T09:00:00Z", remindAt: "2026-09-01T08:30:00Z" }]);
+      }
+      return Promise.resolve(undefined);
+    });
+    render(<TodoTool />);
+    fireEvent.click(await screen.findByRole("button", { name: "编辑任务" }));
+
+    fireEvent.change(screen.getByLabelText("截止时间"), { target: { value: "" } });
+    fireEvent.change(screen.getByLabelText("提醒时间"), { target: { value: "" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    // 清空必须显式发送 null：后端把「字段省略」当作「不修改」，只有 null 才会清空。
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("update_todo", expect.objectContaining({
+      id: item.id,
+      input: expect.objectContaining({ dueAt: null, remindAt: null }),
     })));
   });
 
@@ -610,6 +647,84 @@ describe("TodoTool", () => {
 
     const success = await screen.findByText("导出成功");
     expect(success.closest(".todo-io-toast")).toHaveClass("is-success");
+  });
+
+  /**
+   * 导入是整份替换（含回收站），必须在写入前展示覆盖范围并等待确认。
+   * 旧实现选完文件直接覆盖，误选一次原任务就全没了。
+   */
+  it("导入任务先确认覆盖范围，取消时不应用导入", async () => {
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_todos") return Promise.resolve([]);
+      if (command === "import_todos") return Promise.resolve({
+        path: "C:/temp/levitaire-todos.json",
+        importedItems: 1,
+        currentItems: 3,
+        currentDeleted: 1,
+      });
+      return Promise.resolve(undefined);
+    });
+    render(<TodoTool />);
+    await act(async () => { await Promise.resolve(); });
+
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    fireEvent.click(screen.getByRole("button", { name: /导入任务/ }));
+
+    expect(await screen.findByText(/导入将整份替换现有 4 条任务（其中回收站 1 条）/)).toBeInTheDocument();
+    // 确认前绝不能发出写入请求。
+    expect(mockInvoke).not.toHaveBeenCalledWith("apply_todo_import", expect.anything());
+
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(screen.queryByText(/导入将整份替换现有/)).not.toBeInTheDocument();
+    expect(mockInvoke).not.toHaveBeenCalledWith("apply_todo_import", expect.anything());
+  });
+
+  it("确认后才带文件路径应用导入", async () => {
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_todos") return Promise.resolve([]);
+      if (command === "import_todos") return Promise.resolve({
+        path: "C:/temp/levitaire-todos.json",
+        importedItems: 1,
+        currentItems: 0,
+        currentDeleted: 0,
+      });
+      return Promise.resolve(undefined);
+    });
+    render(<TodoTool />);
+    await act(async () => { await Promise.resolve(); });
+
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    fireEvent.click(screen.getByRole("button", { name: /导入任务/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "确认导入" }));
+
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("apply_todo_import", {
+      path: "C:/temp/levitaire-todos.json",
+    }));
+    expect(await screen.findByText("导入成功")).toBeInTheDocument();
+  });
+
+  it("关闭更多操作面板会丢弃未确认的导入预览", async () => {
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_todos") return Promise.resolve([]);
+      if (command === "import_todos") return Promise.resolve({
+        path: "C:/temp/levitaire-todos.json",
+        importedItems: 1,
+        currentItems: 0,
+        currentDeleted: 0,
+      });
+      return Promise.resolve(undefined);
+    });
+    render(<TodoTool />);
+    await act(async () => { await Promise.resolve(); });
+
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    fireEvent.click(screen.getByRole("button", { name: /导入任务/ }));
+    expect(await screen.findByText(/将导入 1 条任务/)).toBeInTheDocument();
+
+    // 关闭再打开「更多操作」：未确认的预览不能复活
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    fireEvent.click(screen.getByRole("button", { name: "更多操作" }));
+    expect(screen.queryByText(/将导入 1 条任务/)).not.toBeInTheDocument();
   });
 
   it("清空回收站必须二次确认，确认前不发永久删除请求", async () => {

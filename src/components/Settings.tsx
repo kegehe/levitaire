@@ -232,6 +232,8 @@ function Settings() {
   const toolSnapshotLoadedRef = useRef(false);
   const [autoStart, setAutoStart] = useState(false);
   const [autoStartError, setAutoStartError] = useState(false);
+  // 注册表存在自启动项但指向其他路径（程序被移动/旧版本残留），需提示用户重新开启
+  const [autoStartStale, setAutoStartStale] = useState(false);
   const persistedThemePreferencesRef = useRef<ThemePreferences>(getStoredThemePreferences());
   const themeSaveVersionRef = useRef(0);
   const themeSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -250,6 +252,8 @@ function Settings() {
   const [orbIcon, setOrbIconState] = useState<OrbIconId>(() => getOrbIcon());
   const orbIconSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const [isClosing, setIsClosing] = useState(false);
+  /** 配置文件读取失败的原因：只读期间所有设置都不会落盘，必须让用户看得见。 */
+  const [configStorageNotice, setConfigStorageNotice] = useState("");
   const settingsShellRef = useRef<HTMLDivElement | null>(null);
   // 关闭流程守卫：请求过一次后忽略再次点击，避免快速重复点击导致退出动画/定时器错乱
   const closingRequestedRef = useRef(false);
@@ -492,6 +496,8 @@ function Settings() {
   const [qiHistoryStatus, setQiHistoryStatus] = useState<"idle" | "cleared" | "error">("idle");
   /** 单条删除 / 收藏失败时的行内提示 */
   const [qiHistoryActionError, setQiHistoryActionError] = useState("");
+  /** 历史文件读取失败的原因：只读期间新记录不会落盘，必须让用户看得见。 */
+  const [qiHistoryStorageNotice, setQiHistoryStorageNotice] = useState("");
   const [qiHistoryEnabled, setQiHistoryEnabled] = useState(true);
   const [qiHistoryEnabledStatus, setQiHistoryEnabledStatus] = useState<"idle" | "saved" | "error">(
     "idle",
@@ -530,12 +536,29 @@ function Settings() {
   const qiHistoryLimitRef = useRef(5);
   const qiHistoryLimitSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
   const qiHistoryLimitSaveVersionRef = useRef(0);
+  // 历史刷新的请求序号：聚焦、切页签、清空都会触发刷新，早发出的请求可能晚回来。
+  // 只认最后一次，否则旧响应会把刚清空的列表 / 新提示覆盖回去。
+  const qiHistoryRefreshSeqRef = useRef(0);
 
   // 设置窗口会被隐藏后复用，不能依赖组件重新挂载来更新历史。
   const refreshQiHistory = useCallback(async () => {
+    const seq = ++qiHistoryRefreshSeqRef.current;
     try {
-      const history = await invoke<QuickInputHistoryItem[]>("get_quick_input_history");
+      const [history, noticeResult] = await Promise.all([
+        invoke<QuickInputHistoryItem[]>("get_quick_input_history"),
+        // 纯提示信息：查询失败不能连带把历史列表也判成加载失败，
+        // 也不能把上一轮已知的只读提示抹掉（瞬时失败 ≠ 问题消失）。
+        invoke<string | null>("get_quick_input_history_notice")
+          .then((notice) => ({ ok: true as const, notice }))
+          .catch(() => ({ ok: false as const })),
+      ]);
+      if (seq !== qiHistoryRefreshSeqRef.current) return;
       setQiHistory(history);
+      if (noticeResult.ok) {
+        setQiHistoryStorageNotice(
+          typeof noticeResult.notice === "string" ? noticeResult.notice : "",
+        );
+      }
     } catch (err) {
       console.error("Failed to refresh quick input history:", err);
     }
@@ -1192,6 +1215,59 @@ function Settings() {
     }
   }, [activeTab, checkHotkeyConflicts]);
 
+  // 读取自启动真实状态：后端会校验注册表项是否指向当前程序，
+  // 指向旧路径时返回 stale，供界面提示用户重新开启。
+  //
+  // 两个独立序号避免互相干扰：
+  // - userVersion 只在用户切换开关时递增，用于丢弃“点击之前发出”的刷新响应，
+  //   同时让慢回调不覆盖更晚的用户操作；
+  // - refreshId 只用于丢弃更早的刷新请求。
+  // 刷新还必须避开写入在途的窗口，否则可能读到写入前的旧快照。
+  const autoStartUserVersionRef = useRef(0);
+  const autoStartRefreshIdRef = useRef(0);
+  // 最近一次经后端确认的状态：写入失败时回滚到这里，而不是简单取反
+  // （连续两次写入都失败时，取反会回到从未落盘的状态）
+  const autoStartConfirmedRef = useRef(false);
+  // 写操作串行队列：连续快速点击时后一次 invoke 必须等前一次完成，
+  // 否则两次写入可能乱序落盘，界面与注册表不一致
+  const autoStartWriteQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const autoStartPendingWritesRef = useRef(0);
+  const refreshAutoStartStatus = useCallback(() => {
+    const refreshId = ++autoStartRefreshIdRef.current;
+    const userVersion = autoStartUserVersionRef.current;
+    // 发起请求时已有写入在途：该快照可能是写入前的旧值。
+    // 必须在发起时记录，不能只在响应时检查——写入可能在响应到达前完成
+    const blockedByPendingWrite = autoStartPendingWritesRef.current > 0;
+    invoke<{ enabled: boolean; stale: boolean }>("get_auto_start")
+      .then((status) => {
+        if (refreshId !== autoStartRefreshIdRef.current) return;
+        if (userVersion !== autoStartUserVersionRef.current) return;
+        if (blockedByPendingWrite || autoStartPendingWritesRef.current > 0) return;
+        autoStartConfirmedRef.current = status.enabled;
+        setAutoStart(status.enabled);
+        setAutoStartStale(status.stale);
+        // 刷新成功说明当前状态已是最新，上次写入失败的提示不再成立
+        setAutoStartError(false);
+      })
+      .catch((err) => console.error("Failed to get auto start status:", err));
+  }, []);
+
+  // 配置文件读不出来时后端会拒绝所有保存：窗口打开就先说明原因，
+  // 别让用户改了一堆设置、逐项保存失败后才发现。
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<string | null>("get_config_storage_notice")
+      .then((notice) => {
+        if (!cancelled && typeof notice === "string" && notice) {
+          setConfigStorageNotice(notice);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   // 按页签懒加载：仅当首次进入某页签时才拉取对应工具/设置的后端配置，
   // 避免打开设置（默认停留在「通用」）就一次性读取截图、录屏、系统监控、
   // 番茄钟、待办、快速输入等全部工具的配置与数据。
@@ -1201,9 +1277,7 @@ function Settings() {
 
     switch (activeTab) {
       case "general":
-        invoke<boolean>("get_auto_start")
-          .then((enabled) => setAutoStart(enabled))
-          .catch((err) => console.error("Failed to get auto start status:", err));
+        refreshAutoStartStatus();
         break;
       case "ai":
         invoke<AiConfig>("get_ai_config")
@@ -1423,7 +1497,7 @@ function Settings() {
         });
         break;
     }
-  }, [activeTab]);
+  }, [activeTab, refreshAutoStartStatus]);
 
   // 看门狗状态来自**长驻后台任务**：周期检查（以及「立即检查」）跑完都会推一条全量快照。
   // 只在进页签时读一次的话，设置页一直开着也看不到新的「上次检查 / 告警 / 最近错误」，
@@ -1533,6 +1607,11 @@ function Settings() {
           }
           // 重新聚焦即视为新一轮窗口会话：使快照失效，确保再进入相关页签时取到最新状态
           toolSnapshotLoadedRef.current = false;
+          // 注册表自启动项可能在本窗口隐藏期间被改写（重装、移动程序目录），
+          // 重读一次才能如实反映“指向旧路径”的失效状态。同时清掉通用页签的
+          // 懒加载标记，覆盖“隐藏时停在别的页签、之后才切回通用”的情况
+          loadedTabsRef.current.general = false;
+          if (activeTabRef.current === "general") refreshAutoStartStatus();
           if (activeTabRef.current === "quick-input") void refreshQiHistory();
           // 看门狗是后台任务：窗口隐藏期间可能已经跑过好几轮，重新聚焦时重读一次，
           // 否则「上次检查 / 告警 / 最近错误」会停在打开窗口那一刻的副本上。
@@ -1561,7 +1640,7 @@ function Settings() {
       if (closeTimerRef.current !== null) globalThis.clearTimeout(closeTimerRef.current);
       unlisten?.();
     };
-  }, [refreshQiHistory, refreshToolEnableSnapshot, refreshWatchStatus]);
+  }, [refreshAutoStartStatus, refreshQiHistory, refreshToolEnableSnapshot, refreshWatchStatus]);
 
   // 切换到快速输入页时主动刷新，保证用户看到的是当前后端历史。
   useEffect(() => {
@@ -2378,6 +2457,9 @@ function Settings() {
     try {
       await invoke("clear_quick_input_history");
       setQiHistory([]);
+      // 文件删除成功后后端会解除只读（HISTORY_LOAD_ISSUE 置空），
+      // 提示必须同步刷新 —— 否则「本次运行不会保存」会一直挂到切页签为止。
+      await refreshQiHistory();
       setQiHistoryStatus("cleared");
       setTimeout(() => setQiHistoryStatus("idle"), 2000);
     } catch (err) {
@@ -2634,6 +2716,11 @@ function Settings() {
           ))}
         </nav>
         <main className="settings-content">
+          {configStorageNotice && (
+            <p className="settings-storage-notice" role="alert">
+              {configStorageNotice}
+            </p>
+          )}
           {/* ── 通用 ──────────────────────────────────────── */}
           {activeTab === "general" && (
             <>
@@ -2650,16 +2737,44 @@ function Settings() {
                       checked={autoStart}
                       onChange={(e) => {
                         const enabled = e.target.checked;
+                        // 只递增用户操作版本：在途刷新据此丢弃，慢回调也不会覆盖后续操作
+                        const userVersion = ++autoStartUserVersionRef.current;
+                        autoStartPendingWritesRef.current += 1;
                         setAutoStart(enabled);
                         setAutoStartError(false);
-                        invoke("set_auto_start", { enable: enabled }).catch((err) => {
-                          console.error("Failed to set auto start:", err);
-                          setAutoStart(!enabled);
-                          setAutoStartError(true);
-                        });
+                        // 写入串行执行：前一次失败也不能阻断后续操作
+                        autoStartWriteQueueRef.current = autoStartWriteQueueRef.current
+                          .catch(() => {})
+                          .then(() => invoke("set_auto_start", { enable: enabled }))
+                          .then(() => {
+                            // 写入按队列串行执行，成功即代表注册表已切到这次的值。
+                            // 即使期间用户又切换过（版本号已过期），也必须记录，
+                            // 否则后续写入失败时回滚会落到与注册表相反的状态。
+                            autoStartConfirmedRef.current = enabled;
+                            // 期间用户又切换过时，以更新的那次结果为准
+                            if (userVersion !== autoStartUserVersionRef.current) return;
+                            // 写入成功后注册表已指向当前程序，失效提示随之清除
+                            setAutoStartStale(false);
+                            setAutoStartError(false);
+                          })
+                          .catch((err) => {
+                            console.error("Failed to set auto start:", err);
+                            // 慢请求的失败回调不能覆盖更晚的用户操作
+                            if (userVersion !== autoStartUserVersionRef.current) return;
+                            setAutoStart(autoStartConfirmedRef.current);
+                            setAutoStartError(true);
+                          })
+                          .finally(() => {
+                            autoStartPendingWritesRef.current -= 1;
+                          });
                       }}
                     />
                   </div>
+                  {autoStartStale && !autoStartError && (
+                    <span className="settings-hint" style={{ color: "var(--color-warning-fg)" }}>
+                      自启动项指向的不是当前程序，请重新开启
+                    </span>
+                  )}
                   {autoStartError && (
                     <span className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
                       设置失败
@@ -3779,6 +3894,15 @@ function Settings() {
                 {qiHistoryEnabledStatus === "error" && (
                   <span className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
                     保存失败
+                  </span>
+                )}
+                {qiHistoryStorageNotice && (
+                  <span
+                    className="settings-hint"
+                    style={{ color: "var(--color-danger-fg)", display: "block" }}
+                    role="alert"
+                  >
+                    {qiHistoryStorageNotice}
                   </span>
                 )}
                 <div className="qi-snippet-list">

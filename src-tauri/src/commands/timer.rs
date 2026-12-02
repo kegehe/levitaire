@@ -133,6 +133,12 @@ pub fn get_timers(
     Ok(state.payload())
 }
 
+/// 计时器文件读取失败的原因。时间工具窗打开时提示「本次运行不会保存」。
+#[tauri::command]
+pub fn get_timer_storage_notice(state: State<'_, crate::timer::TimerState>) -> Option<String> {
+    state.load_notice()
+}
+
 #[tauri::command]
 pub fn create_timer(
     input: crate::timer::CreateTimerInput,

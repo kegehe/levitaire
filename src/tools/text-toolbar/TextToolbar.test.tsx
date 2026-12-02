@@ -1594,7 +1594,8 @@ describe("FloatingToolbar 二维码功能", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearMockListeners();
-    mockToDataURL.mockResolvedValue("data:image/png;base64,mock-qr-data");
+    // base64 内容为 "mock-qr-data"，需为合法 base64，复制逻辑会本地解码
+    mockToDataURL.mockResolvedValue("data:image/png;base64,bW9jay1xci1kYXRh");
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === "get_ai_config") {
         return Promise.resolve({
@@ -1704,7 +1705,7 @@ describe("FloatingToolbar 二维码功能", () => {
 
     const img = document.querySelector(".toolbar-qrcode-image") as HTMLImageElement;
     expect(img).toBeInTheDocument();
-    expect(img.src).toContain("data:image/png;base64,mock-qr-data");
+    expect(img.src).toContain("data:image/png;base64,bW9jay1xci1kYXRh");
     expect(img.alt).toBe("二维码");
   });
 
@@ -2137,6 +2138,84 @@ describe("FloatingToolbar 二维码功能", () => {
     }
   });
 
+  it("复制二维码不经过 fetch，剪贴板写入 PNG Blob（规避 CSP connect-src 拦截）", async () => {
+    // 打包版 CSP 的 connect-src 不含 data:，fetch(dataUrl) 会被拦截；
+    // 复制逻辑必须本地解码 data URL，因此这里让 fetch 直接失败并断言未被调用
+    const originalFetch = globalThis.fetch;
+    const originalClipboardItem = globalThis.ClipboardItem;
+    const originalClipboard = navigator.clipboard;
+    const originalClipboardDesc = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const originalWriteDesc = originalClipboard
+      ? Object.getOwnPropertyDescriptor(originalClipboard, "write")
+      : undefined;
+
+    const fetchSpy = vi.fn().mockRejectedValue(new TypeError("Failed to fetch"));
+    const writeSpy = vi.fn().mockResolvedValue(undefined);
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    class MockClipboardItem {
+      constructor(public readonly items: Record<string, Blob>) {}
+    }
+    Object.defineProperty(globalThis, "ClipboardItem", {
+      value: MockClipboardItem,
+      configurable: true,
+      writable: true,
+    });
+    // 仅替换 write，保留 clipboard 其余成员；无 clipboard 时补一个最小实现
+    if (originalClipboard) {
+      Object.defineProperty(originalClipboard, "write", {
+        value: writeSpy,
+        configurable: true,
+        writable: true,
+      });
+    } else {
+      Object.defineProperty(navigator, "clipboard", {
+        value: { write: writeSpy },
+        configurable: true,
+      });
+    }
+
+    try {
+      render(<FloatingToolbar />);
+      await showToolbar("test");
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "二维码" }));
+      });
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "复制" }));
+      });
+      await flush();
+
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(writeSpy).toHaveBeenCalledTimes(1);
+
+      const [clipboardItems] = writeSpy.mock.calls[0] as unknown as [MockClipboardItem[]];
+      const blob = clipboardItems[0].items["image/png"];
+      expect(blob).toBeInstanceOf(Blob);
+      expect(blob.type).toBe("image/png");
+      expect(blob.size).toBe("mock-qr-data".length);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (originalClipboardItem === undefined) {
+        delete (globalThis as Record<string, unknown>).ClipboardItem;
+      } else {
+        globalThis.ClipboardItem = originalClipboardItem;
+      }
+      if (originalClipboard) {
+        if (originalWriteDesc) {
+          Object.defineProperty(originalClipboard, "write", originalWriteDesc);
+        } else {
+          delete (originalClipboard as unknown as Record<string, unknown>).write;
+        }
+      } else if (originalClipboardDesc) {
+        Object.defineProperty(navigator, "clipboard", originalClipboardDesc);
+      } else {
+        delete (navigator as unknown as Record<string, unknown>).clipboard;
+      }
+    }
+  });
+
   // ── 下载功能 ──────────────────────────────────────────────
 
   it("点击下载按钮调用 save_image 命令", async () => {
@@ -2169,7 +2248,7 @@ describe("FloatingToolbar 二维码功能", () => {
     });
 
     expect(mockInvoke).toHaveBeenCalledWith("save_image", {
-      base64Data: "data:image/png;base64,mock-qr-data",
+      base64Data: "data:image/png;base64,bW9jay1xci1kYXRh",
       filename: "qrcode.png",
     });
   });
@@ -3990,7 +4069,8 @@ describe("FloatingToolbar Esc 事件转发", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     clearMockListeners();
-    mockToDataURL.mockResolvedValue("data:image/png;base64,mock-qr-data");
+    // base64 内容为 "mock-qr-data"，需为合法 base64，复制逻辑会本地解码
+    mockToDataURL.mockResolvedValue("data:image/png;base64,bW9jay1xci1kYXRh");
     mockInvoke.mockImplementation((cmd: string) => {
       if (cmd === "get_ai_config") {
         return Promise.resolve({

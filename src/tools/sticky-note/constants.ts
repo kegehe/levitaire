@@ -98,12 +98,13 @@ export function stripImgTokens(text: string, replacement = "[图片]"): string {
  * 水合时仅把符合该格式的令牌还原为图片，其余按普通文本渲染——
  * 避免用户字面输入的 `[[img:...]]` 被改写成无法还原的破图。
  *
- * 扩展名清单必须与后端两份一起改（少一处就会分成两套口径：前端认、后端不认的令牌
+ * 扩展名清单必须与后端保持一致（少一处就会分成两套口径：前端认、后端不认的令牌
  * 会渲染成图片，但「复制 / 删除图片」两条命令会被 `validated_image_rel` 拒绝）：
- *   - `sticky_note::IMAGE_SOURCE_EXTS`（落盘白名单，也是 `image` 依赖开启的特性清单）
- *   - 后端 `is_generated_image_file`（`validated_image_rel` 用它挡越界路径）
- * 三处目前都是 png / jpg / jpeg / gif / bmp —— 没有 webp：`Cargo.toml` 的 `image`
- * 没开 `webp` 特性，放进来只会得到一句「图片解码失败」。
+ *   - 后端 `sticky_note::IMAGE_SOURCE_EXTS`（落盘白名单；`is_generated_image_file`
+ *     直接复用它，无需另改）
+ *   - 本文件的 `IMG_REL_PATTERN` 与 `IMAGE_FILE_PATTERN`
+ * 三处目前都是 png / jpg / jpeg / gif / bmp。`image` 依赖虽已开启 webp/tiff/ico 解码，
+ * 但便签白名单暂未放开这些格式 —— 放开时必须三处一起改，否则会分成两套口径。
  */
 export const IMG_REL_PATTERN = "^note-\\d+-\\d+/img_\\d+_\\d+\\.(png|jpg|jpeg|gif|bmp)$";
 

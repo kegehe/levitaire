@@ -75,7 +75,7 @@ export function isAutoSizeEcho(
  * 与后端 `image` 依赖开启的特性（png/gif/jpeg/bmp，见 Cargo.toml）对应：
  * 只有这些格式能落盘成 PNG。
  *
- * 不在表里的图片类型（`image/svg+xml`、没开 webp 特性的 `image/webp` …）**要接管但落不下来**：
+ * 不在表里的图片类型（`image/svg+xml`、不在便签白名单的 `image/webp` …）**要接管但落不下来**：
  * 见 `onPaste` —— 接管并说明原因，比放给浏览器插一张存不下的 `<img>` 好。
  */
 const PASTABLE_IMAGE_TYPES = new Set([
@@ -334,7 +334,7 @@ function StickyNote() {
   const [colorId, setColorId] = useState<string>("yellow");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [isEmpty, setIsEmpty] = useState(true);
-  // 便利贴图片根目录（后端 app_data_dir/sticky-images）。state 用于驱动
+  // 便利贴图片根目录（后端 localAppData/sticky-images）。state 用于驱动
   // 目录就绪后的补图 effect；ref 供异步回调读取最新值，避免闭包取到旧空串。
   const [imagesDir, setImagesDir] = useState("");
   const imagesDirRef = useRef("");
@@ -1025,7 +1025,7 @@ function StickyNote() {
    * 剪贴板可能同时含文本（富文本网页里复制「文字 + 图片」），接管时要把文本自己补回去，
    * 否则一 `preventDefault` 就把随图文字静默丢掉。
    *
-   * ⚠️ **落不下来的图片类型也必须接管**（`image/svg+xml`、未开 webp 特性的 webp …）：
+   * ⚠️ **落不下来的图片类型也必须接管**（`image/svg+xml`、不在便签白名单的 webp …）：
    * 放给浏览器默认行为，它会插一张靠 `blob:` / `data:` 的 `<img>` —— 那种图片在正文里不落
    * 任何令牌（`serializeEditorText` 只认 `data-note-img`），于是用户看着图贴进来了、
    * 重新打开便签却没有，比「什么都不发生」更糟。接管 + 说明原因才是可解释的行为。

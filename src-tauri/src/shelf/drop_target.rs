@@ -5,16 +5,16 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Emitter, Manager};
 use windows::core::{BOOL, HRESULT};
-use windows_core::implement;
 use windows::Win32::Foundation::{HWND, LPARAM, POINTL};
-use windows::Win32::System::Com::{IDataObject, FORMATETC, DVASPECT_CONTENT, TYMED_HGLOBAL};
+use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::Ole::{
-    IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, ReleaseStgMedium, RevokeDragDrop,
-    CF_HDROP, DROPEFFECT, DROPEFFECT_COPY,
+    IDropTarget, IDropTarget_Impl, OleInitialize, RegisterDragDrop, ReleaseStgMedium,
+    RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::EnumChildWindows;
+use windows_core::implement;
 
 use super::AddStatus;
 use crate::shelf::ShelfStore;
@@ -197,17 +197,29 @@ impl IDropTarget_Impl for ShelfDropTarget_Impl {
         _pt: &POINTL,
         pdweffect: *mut DROPEFFECT,
     ) -> windows::core::Result<()> {
-        let accepts = !self.store_is_dragging() && offers_files(pdataobj);
+        let offers = offers_files(pdataobj);
+        // 旧版本的副本还在迁移时不接收拖入：`add_paths` 要等迁移结果，而 Drop
+        // 跑在主线程上，为一次几 GB 的复制同步等待会把整个应用冻住。让光标从
+        // 一开始就显示「不可放下」，比松手后才发现没收录更诚实。
+        let ready = self.store_is_ready();
+        if offers && !ready {
+            crate::utils::logger::log("shelf", "暂存架正在迁移旧文件，本次拖入已忽略");
+        }
+        let accepts = ready && !self.store_is_dragging() && offers;
         self.accepts.store(accepts, Ordering::SeqCst);
         if accepts {
             self.hover.enter(&self.app);
         } else {
-            // 拖的是文本/链接（或者正在从自己拖出）：不能继续显示「松手放入」。
+            // 拖的是文本/链接、正在从自己拖出，或旧文件还在迁移：不能显示「松手放入」。
             self.hover.clear(&self.app);
         }
         write_effect(
             pdweffect,
-            if accepts { DROPEFFECT_COPY } else { DROPEFFECT(0) },
+            if accepts {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT(0)
+            },
         );
         Ok(())
     }
@@ -221,7 +233,11 @@ impl IDropTarget_Impl for ShelfDropTarget_Impl {
         let accepts = self.accepts.load(Ordering::SeqCst) && !self.store_is_dragging();
         write_effect(
             pdweffect,
-            if accepts { DROPEFFECT_COPY } else { DROPEFFECT(0) },
+            if accepts {
+                DROPEFFECT_COPY
+            } else {
+                DROPEFFECT(0)
+            },
         );
         Ok(())
     }
@@ -258,15 +274,20 @@ impl IDropTarget_Impl for ShelfDropTarget_Impl {
         }
         let results = store.add_paths(&paths);
         // 一项都没收下时不能回复制。回了复制，浏览器会删掉临时文件，文件却不在暂存架里。
-        let took = results.iter().any(|result| {
-            matches!(result.status, AddStatus::Added | AddStatus::Topped)
-        });
+        let took = results
+            .iter()
+            .any(|result| matches!(result.status, AddStatus::Added | AddStatus::Topped));
         write_effect(
             pdweffect,
             if took { DROPEFFECT_COPY } else { DROPEFFECT(0) },
         );
-        if results.iter().any(|result| result.status != AddStatus::Ignored) {
-            let _ = self.app.emit_to("file-shelf-overlay", "file-shelf-changed", &results);
+        if results
+            .iter()
+            .any(|result| result.status != AddStatus::Ignored)
+        {
+            let _ = self
+                .app
+                .emit_to("file-shelf-overlay", "file-shelf-changed", &results);
         }
         Ok(())
     }
@@ -277,6 +298,12 @@ impl ShelfDropTarget_Impl {
         self.app
             .try_state::<ShelfStore>()
             .is_some_and(|store| store.is_dragging())
+    }
+
+    fn store_is_ready(&self) -> bool {
+        self.app
+            .try_state::<ShelfStore>()
+            .is_some_and(|store| store.is_ready())
     }
 }
 

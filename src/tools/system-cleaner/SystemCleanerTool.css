@@ -796,6 +796,16 @@
   margin-top: 3px;
 }
 
+/* 隔离区截断提示与「加载更多 / 显示全部 / 收起」入口。 */
+.cleaner-quarantine-more {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  border-top: 1px solid var(--color-border);
+  padding: 6px 0;
+}
+
 .cleaner-tag-warn {
   padding: 0 5px;
   border-radius: 4px;
@@ -808,39 +818,6 @@
 .cleaner-btn-danger {
   border-color: var(--color-danger);
   color: var(--color-danger-fg);
-}
-
-/* ── 确认条 ─────────────────────────────────────────────────────────── */
-
-.cleaner-confirm {
-  margin: 8px 12px;
-  padding: 8px 10px;
-  border: 1px solid var(--color-warning);
-  border-radius: 8px;
-  background: var(--color-warning-subtle);
-}
-
-.cleaner-confirm-danger {
-  border-color: var(--color-danger);
-  background: var(--color-danger-subtle);
-}
-
-.cleaner-confirm-title {
-  font-weight: 600;
-  margin-bottom: 4px;
-}
-
-.cleaner-confirm p {
-  margin: 3px 0;
-  line-height: 1.5;
-  word-break: break-all;
-}
-
-.cleaner-confirm-actions {
-  display: flex;
-  gap: 8px;
-  justify-content: flex-end;
-  margin-top: 6px;
 }
 
 /* ── 审计日志 ───────────────────────────────────────────────────────── */

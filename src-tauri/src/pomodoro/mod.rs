@@ -153,7 +153,8 @@ impl PomodoroState {
         self.config.lock().map(|c| c.clone()).unwrap_or_default()
     }
 
-    /// 更新配置。当前阶段总时长变化且未在计时时，剩余时间复位到新总长。
+    /// 更新配置。当前阶段总时长变化时：未计时且本轮尚未开始则跟随新总长，
+    /// 暂停中保留已走完的剩余时间；运行中仅在剩余超过新总长时压缩。
     /// 对越界时长做钳制，防御脏数据（如手动编辑 config.json）。
     pub fn set_config(&self, config: PomodoroConfig) {
         let _transition = self.transition_lock.lock().unwrap();
@@ -171,16 +172,25 @@ impl PomodoroState {
         };
         let stage = *self.stage.lock().unwrap();
         let new_total = config.total_secs(stage);
+        let old_total = self.config().total_secs(stage);
         let running = self.running.load(Ordering::SeqCst);
         {
             let mut rem = self.remaining_secs.lock().unwrap();
-            if !running || *rem > new_total {
-                *rem = new_total;
+            if running {
                 // 运行中压缩时长：同步重设 end_time，保持 UI 剩余与到点一致。
-                // 未在计时时 end_time 本为 None，保持不动。
-                if running {
+                // 未压缩（剩余仍在新总长之内）时不动剩余时间。
+                if *rem > new_total {
+                    *rem = new_total;
                     *self.end_time.lock().unwrap() =
                         Some(Instant::now() + Duration::from_secs(new_total));
+                }
+            } else if new_total != old_total {
+                // 未计时：仅当本轮尚未开始（剩余仍等于旧总时长）时跟随新时长；
+                // 暂停中或已计时一段后修改提醒方式等无关配置，都不能把进度重置
+                // 为整段时长。剩余超过新总长（改短到小于已用时长）时钳制，
+                // 避免剩余 > 总时长导致进度环溢出、到点时间比设定更长。
+                if *rem == old_total || *rem > new_total {
+                    *rem = new_total;
                 }
             }
         }
@@ -487,6 +497,82 @@ mod tests {
         let p = state.payload();
         assert_eq!(p.total_secs, 2700);
         assert_eq!(p.remaining_secs, 2700);
+    }
+
+    /// 暂停中修改无关配置（提醒方式、自动开始等）不得重置剩余时间
+    #[test]
+    fn test_set_config_keeps_paused_remaining_for_unrelated_changes() {
+        let state = PomodoroState::default();
+        // 模拟「专注 1 分钟后暂停」：剩余 1500-60=1440，未在计时
+        *state.remaining_secs.lock().unwrap() = 1440;
+        let mut cfg = state.config();
+        cfg.notify_sound_type = Some(PomodoroNotifySound::Tone);
+        cfg.auto_start_next = true;
+        state.set_config(cfg);
+        let p = state.payload();
+        assert_eq!(p.remaining_secs, 1440);
+        assert_eq!(p.total_secs, 1500);
+    }
+
+    /// 暂停中修改当前阶段时长：已计时的部分保留，不跳回新整段时长
+    #[test]
+    fn test_set_config_keeps_paused_progress_when_total_changes() {
+        let state = PomodoroState::default();
+        *state.remaining_secs.lock().unwrap() = 1440;
+        state.set_config(PomodoroConfig {
+            work_minutes: 30,
+            ..Default::default()
+        });
+        let p = state.payload();
+        assert_eq!(p.total_secs, 1800);
+        assert_eq!(p.remaining_secs, 1440);
+    }
+
+    /// 空闲且本轮未开始（剩余等于旧总时长）时改当前阶段时长，剩余跟随新总时长
+    #[test]
+    fn test_set_config_resets_idle_unstarted_round_only() {
+        let state = PomodoroState::default();
+        state.set_config(PomodoroConfig {
+            work_minutes: 30,
+            ..Default::default()
+        });
+        assert_eq!(state.payload().remaining_secs, 1800);
+        // 再次保存时长未变的配置（如只改提醒方式）不产生变化
+        state.set_config(PomodoroConfig {
+            work_minutes: 30,
+            notify_sound_type: Some(PomodoroNotifySound::None),
+            ..Default::default()
+        });
+        assert_eq!(state.payload().remaining_secs, 1800);
+    }
+
+    /// 运行中压缩当前阶段时长：剩余钳制到新总长并重设 end_time
+    #[test]
+    fn test_set_config_shrinks_running_remaining() {
+        let state = PomodoroState::default();
+        state.running.store(true, Ordering::SeqCst);
+        state.set_config(PomodoroConfig {
+            work_minutes: 10,
+            ..Default::default()
+        });
+        let p = state.payload();
+        assert_eq!(p.total_secs, 600);
+        assert_eq!(p.remaining_secs, 600);
+        assert!(state.end_time.lock().unwrap().is_some());
+    }
+
+    /// 暂停中把当前阶段时长改得比剩余还短：剩余钳制到新总长，不出现剩余 > 总长
+    #[test]
+    fn test_set_config_clamps_paused_remaining_when_total_shrinks_below_it() {
+        let state = PomodoroState::default();
+        *state.remaining_secs.lock().unwrap() = 1440;
+        state.set_config(PomodoroConfig {
+            work_minutes: 20,
+            ..Default::default()
+        });
+        let p = state.payload();
+        assert_eq!(p.total_secs, 1200);
+        assert_eq!(p.remaining_secs, 1200);
     }
 
     #[test]

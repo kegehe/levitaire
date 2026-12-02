@@ -39,6 +39,489 @@ describe("Settings 悬浮窗位置恢复", () => {
     expect(screen.getByRole("button", { name: "全部恢复默认位置" })).toBeInTheDocument();
   });
 
+  it("配置文件读取失败时在设置页顶部提示本次运行不会保存", async () => {
+    const notice = "配置文件读取失败（拒绝访问）。为避免覆盖原数据，本次运行不会保存任何修改";
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_config_storage_notice") return Promise.resolve(notice);
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(notice);
+  });
+
+  it("自启动项指向失效路径时显示未开启并提示重新开启", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve({ enabled: false, stale: true });
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText("开机自启动")).not.toBeChecked();
+    expect(screen.getByText("自启动项指向的不是当前程序，请重新开启")).toBeInTheDocument();
+  });
+
+  it("重新开启自启动成功后清除失效提示", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve({ enabled: false, stale: true });
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("自启动项指向的不是当前程序，请重新开启")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("set_auto_start", { enable: true });
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+    expect(screen.queryByText("自启动项指向的不是当前程序，请重新开启")).not.toBeInTheDocument();
+  });
+
+  it("重新开启自启动失败时显示错误并恢复开关", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve({ enabled: false, stale: true });
+      if (command === "set_auto_start") return Promise.reject(new Error("写注册表失败"));
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText("开机自启动")).not.toBeChecked();
+    expect(screen.getByText("设置失败")).toBeInTheDocument();
+    // 错误提示优先于失效提示，避免同时堆两条文案
+    expect(screen.queryByText("自启动项指向的不是当前程序，请重新开启")).not.toBeInTheDocument();
+  });
+
+  it("重新聚焦设置窗口时重读自启动状态", async () => {
+    let autoStartStatus = { enabled: false, stale: true };
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve(autoStartStatus);
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText("开机自启动")).not.toBeChecked();
+    expect(screen.getByText("自启动项指向的不是当前程序，请重新开启")).toBeInTheDocument();
+
+    // 模拟窗口隐藏期间用户重装了程序并重新开启自启动
+    autoStartStatus = { enabled: true, stale: false };
+    await act(async () => {
+      emitMockFocus(false);
+      emitMockFocus(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+    expect(screen.queryByText("自启动项指向的不是当前程序，请重新开启")).not.toBeInTheDocument();
+  });
+
+  it("重新聚焦刷新成功后清除之前的设置失败提示", async () => {
+    let setFails = true;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve({ enabled: false, stale: false });
+      if (command === "set_auto_start") {
+        return setFails ? Promise.reject(new Error("写注册表失败")) : Promise.resolve("");
+      }
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+    });
+    expect(screen.getByText("设置失败")).toBeInTheDocument();
+
+    // 窗口隐藏后重新打开：刷新读到了真实状态，失败提示应随之消失
+    setFails = false;
+    await act(async () => {
+      emitMockFocus(false);
+      emitMockFocus(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.queryByText("设置失败")).not.toBeInTheDocument();
+  });
+
+  it("在途的状态刷新不会覆盖用户刚切换的开关", async () => {
+    let resolveInitialStatus: (status: { enabled: boolean; stale: boolean }) => void = () => {};
+    let firstRequest = true;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") {
+        if (firstRequest) {
+          firstRequest = false;
+          return new Promise((resolve) => {
+            resolveInitialStatus = resolve;
+          });
+        }
+        return Promise.resolve({ enabled: false, stale: false });
+      }
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 初始状态读取尚未返回时，用户主动开启自启动
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+
+    // 迟到的旧响应（关闭状态）不能把开关改回去
+    await act(async () => {
+      resolveInitialStatus({ enabled: false, stale: true });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+    expect(screen.queryByText("自启动项指向的不是当前程序，请重新开启")).not.toBeInTheDocument();
+  });
+
+  it("连续切换自启动时写入按顺序串行执行", async () => {
+    const pendingWrites: Array<() => void> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve({ enabled: false, stale: false });
+      if (command === "set_auto_start") {
+        return new Promise<void>((resolve) => {
+          pendingWrites.push(() => resolve());
+        });
+      }
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingWrites).toHaveLength(1);
+
+    // 第一次写入尚未完成时再次切换：第二次写入必须排队等待
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingWrites).toHaveLength(1);
+
+    await act(async () => {
+      pendingWrites[0]();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingWrites).toHaveLength(2);
+
+    await act(async () => {
+      pendingWrites[1]();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("set_auto_start", { enable: true });
+    expect(mockInvoke).toHaveBeenCalledWith("set_auto_start", { enable: false });
+    expect(screen.getByLabelText("开机自启动")).not.toBeChecked();
+  });
+
+  it("写入在途时到达的刷新不会导致写入成功结果被丢弃", async () => {
+    const pendingWrites: Array<() => void> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve({ enabled: false, stale: true });
+      if (command === "set_auto_start") {
+        return new Promise<void>((resolve) => {
+          pendingWrites.push(() => resolve());
+        });
+      }
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByText("自启动项指向的不是当前程序，请重新开启")).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 写入未完成时窗口聚焦触发刷新：该快照是写入前的旧值，应被丢弃
+    await act(async () => {
+      emitMockFocus(false);
+      emitMockFocus(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      pendingWrites[0]();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 写入成功仍然有效：开关保持勾选，失效提示清除
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+    expect(screen.queryByText("自启动项指向的不是当前程序，请重新开启")).not.toBeInTheDocument();
+  });
+
+  it("较早发出的刷新响应晚到时不会覆盖较新的结果", async () => {
+    let resolveFirstStatus: (status: { enabled: boolean; stale: boolean }) => void = () => {};
+    let requestCount = 0;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") {
+        requestCount += 1;
+        if (requestCount === 1) {
+          return new Promise((resolve) => {
+            resolveFirstStatus = resolve;
+          });
+        }
+        return Promise.resolve({ enabled: true, stale: false });
+      }
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 第二次刷新（聚焦）先返回，开关变为开启
+    await act(async () => {
+      emitMockFocus(false);
+      emitMockFocus(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+
+    // 第一次刷新的迟到响应（关闭 + 失效）必须被丢弃
+    await act(async () => {
+      resolveFirstStatus({ enabled: false, stale: true });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+    expect(screen.queryByText("自启动项指向的不是当前程序，请重新开启")).not.toBeInTheDocument();
+  });
+
+  it("隐藏时停在其它页签，重新聚焦后切回通用页会重读状态", async () => {
+    let autoStartStatus = { enabled: false, stale: false };
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve(autoStartStatus);
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 切到 AI 页签后关闭窗口；期间注册表值被外部改坏
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "AI 配置" }));
+      await Promise.resolve();
+    });
+    autoStartStatus = { enabled: false, stale: true };
+    await act(async () => {
+      emitMockFocus(false);
+      emitMockFocus(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 重新打开窗口后再切回通用页：必须重读，而不是沿用旧快照
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "通用" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByText("自启动项指向的不是当前程序，请重新开启")).toBeInTheDocument();
+  });
+
+  it("写入成功后到达的旧刷新快照不会把开关改回去", async () => {
+    let resolveStaleRefresh: (status: { enabled: boolean; stale: boolean }) => void = () => {};
+    let getCount = 0;
+    const pendingWrites: Array<() => void> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") {
+        getCount += 1;
+        if (getCount === 1) return Promise.resolve({ enabled: false, stale: false });
+        return new Promise((resolve) => {
+          resolveStaleRefresh = resolve;
+        });
+      }
+      if (command === "set_auto_start") {
+        return new Promise<void>((resolve) => {
+          pendingWrites.push(() => resolve());
+        });
+      }
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    // 写入在途时发起刷新；刷新响应稍后才到
+    await act(async () => {
+      emitMockFocus(false);
+      emitMockFocus(true);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      pendingWrites[0]();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+
+    // 这个快照是写入前读取的旧值，即使此时写入已完成也必须丢弃
+    await act(async () => {
+      resolveStaleRefresh({ enabled: false, stale: true });
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+    expect(screen.queryByText("自启动项指向的不是当前程序，请重新开启")).not.toBeInTheDocument();
+  });
+
+  it("连续两次写入都失败时回到注册表真实状态", async () => {
+    const pendingWrites: Array<{ resolve: () => void; reject: () => void }> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve({ enabled: false, stale: false });
+      if (command === "set_auto_start") {
+        return new Promise<void>((resolve, reject) => {
+          pendingWrites.push({ resolve: () => resolve(), reject: () => reject(new Error("失败")) });
+        });
+      }
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 快速开关两次：两次写入都失败
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByLabelText("开机自启动")).not.toBeChecked();
+    expect(pendingWrites).toHaveLength(1);
+
+    await act(async () => {
+      pendingWrites[0].reject();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingWrites).toHaveLength(2);
+
+    await act(async () => {
+      pendingWrites[1].reject();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    // 注册表从未被改动（仍为关闭），界面不能停在勾选状态
+    expect(screen.getByLabelText("开机自启动")).not.toBeChecked();
+    expect(screen.getByText("设置失败")).toBeInTheDocument();
+  });
+
+  it("前一次写入成功、后一次失败时回滚到注册表真实状态", async () => {
+    const pendingWrites: Array<{ resolve: () => void; reject: () => void }> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_auto_start") return Promise.resolve({ enabled: false, stale: false });
+      if (command === "set_auto_start") {
+        return new Promise<void>((resolve, reject) => {
+          pendingWrites.push({ resolve: () => resolve(), reject: () => reject(new Error("失败")) });
+        });
+      }
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // 快速开→关：第二次写入排队
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByLabelText("开机自启动"));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingWrites).toHaveLength(1);
+
+    // 第一次（开启）成功：虽然版本已过期，也必须记住注册表已是开启
+    await act(async () => {
+      pendingWrites[0].resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(pendingWrites).toHaveLength(2);
+
+    // 第二次（关闭）失败：回滚到注册表真实状态（开启），而不是界面上的关闭
+    await act(async () => {
+      pendingWrites[1].reject();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    expect(screen.getByLabelText("开机自启动")).toBeChecked();
+    expect(screen.getByText("设置失败")).toBeInTheDocument();
+  });
+
   it("悬浮窗位置的说明文案与下方入口逐项一致，不再提及已并入的番茄钟", async () => {
     render(<Settings />);
     await act(async () => {
@@ -93,6 +576,67 @@ describe("Settings 悬浮窗位置恢复", () => {
     expect(mockInvoke).toHaveBeenCalledWith("set_quick_input_history_enabled", {
       enabled: false,
     });
+  });
+
+  it("剪贴板历史读取失败时显示后端只读原因", async () => {
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_quick_input_history_enabled") return Promise.resolve(true);
+      if (command === "get_quick_input_history_limit") return Promise.resolve(5);
+      if (command === "get_quick_input_history") return Promise.resolve([]);
+      if (command === "get_quick_input_history_notice")
+        return Promise.resolve("剪贴板历史文件读取失败（被占用），本次运行不会保存任何修改");
+      if (command === "get_quick_input_snippets_enabled") return Promise.resolve(true);
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "快速输入" }));
+      await Promise.resolve();
+    });
+
+    expect(await screen.findByText(/剪贴板历史文件读取失败/)).toBeInTheDocument();
+  });
+
+  // 后端在「清空历史」成功后会把文件删掉并解除只读；提示必须跟着消失，
+  // 否则用户已经处理好占用问题，界面还一直说「本次运行不会保存」。
+  it("清空历史后只读提示随后端状态一起消失", async () => {
+    let cleared = false;
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_quick_input_history_enabled") return Promise.resolve(true);
+      if (command === "get_quick_input_history_limit") return Promise.resolve(5);
+      if (command === "get_quick_input_history")
+        return Promise.resolve(cleared ? [] : [{ preview: "secret", text: "secret" }]);
+      if (command === "get_quick_input_history_notice")
+        return Promise.resolve(
+          cleared ? null : "剪贴板历史文件读取失败（被占用），本次运行不会保存任何修改",
+        );
+      if (command === "clear_quick_input_history") {
+        cleared = true;
+        return Promise.resolve();
+      }
+      if (command === "get_quick_input_snippets_enabled") return Promise.resolve(true);
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "快速输入" }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/剪贴板历史文件读取失败/)).toBeInTheDocument();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "清空历史" }));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(screen.queryByText(/剪贴板历史文件读取失败/)).toBeNull());
+    expect(mockInvoke).toHaveBeenCalledWith("clear_quick_input_history");
   });
 
   it("拖拽整行调整预设词顺序并保存", async () => {

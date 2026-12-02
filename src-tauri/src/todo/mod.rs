@@ -109,6 +109,20 @@ pub struct TodoFile {
     pub items: Vec<TodoItem>,
 }
 
+/// 导入前的预览：文件内容规模 + 当前待办规模。
+///
+/// 导入是整份替换，前端必须先展示「会覆盖多少条」并由用户确认；
+/// 统计与实际写入在同一把锁内各自完成，确认后如果数据已变化，
+/// 用户看到的数量也只是最小偏差（不影响导入安全性）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TodoImportPreview {
+    pub path: String,
+    pub imported_items: usize,
+    pub current_items: usize,
+    pub current_deleted: usize,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTodoInput {
@@ -137,9 +151,25 @@ pub struct UpdateTodoInput {
     pub tags: Option<Vec<String>>,
     pub list_id: Option<String>,
     pub repeat_rule: Option<TodoRepeatRule>,
-    /// JSON value preserves the distinction between an omitted field and null (clear value).
-    pub due_at: Option<serde_json::Value>,
-    pub remind_at: Option<serde_json::Value>,
+    /// 外层 None = 字段省略（不修改）；Some(None) = 显式 null（清空）；
+    /// Some(Some(v)) = 新值。serde 默认会把 null 也解析成外层 None，
+    /// 故必须配合 `deserialize_nullable_value`。
+    #[serde(default, deserialize_with = "deserialize_nullable_value")]
+    pub due_at: Option<Option<serde_json::Value>>,
+    #[serde(default, deserialize_with = "deserialize_nullable_value")]
+    pub remind_at: Option<Option<serde_json::Value>>,
+}
+
+/// 强制把字段值当作内层 `Option<T>` 解析，从而保留 JSON null：
+/// 省略字段时 serde 不会调用本函数（`default` 给出外层 None），
+/// 字段为 null 时内层解析为 None，即 `Some(None)`。
+fn deserialize_nullable_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<serde_json::Value>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<serde_json::Value>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,16 +194,24 @@ pub struct TodoStore {
     file_path: PathBuf,
     data: Mutex<TodoFile>,
     next_id: AtomicU64,
+    /// 启动时加载文件发现的问题。`readonly` 为 true 时磁盘上的原文件可能完好
+    /// 但读不出来，必须拒绝写回 —— 否则会用内存中的空清单覆盖用户的全部待办。
+    load_error: Option<crate::utils::storage::LoadIssue>,
 }
 
 impl TodoStore {
     pub fn new() -> Self {
-        let file_path = Self::file_path();
-        let data = load_file(&file_path);
+        Self::from_path(Self::file_path())
+    }
+
+    /// 从指定路径加载；测试也走这里，确保 `new()` 的加载/只读传递逻辑被覆盖。
+    fn from_path(file_path: PathBuf) -> Self {
+        let (data, load_error) = load_file(&file_path);
         Self {
             file_path,
             data: Mutex::new(data),
             next_id: AtomicU64::new(1),
+            load_error,
         }
     }
 
@@ -183,6 +221,11 @@ impl TodoStore {
             .join("levitaire");
         let _ = fs::create_dir_all(&dir);
         dir.join("todos.json")
+    }
+
+    /// 启动时加载文件发现的问题（供前端提示）；`None` 表示正常。
+    pub fn load_notice(&self) -> Option<String> {
+        self.load_error.as_ref().map(|issue| issue.message.clone())
     }
 
     pub fn list(
@@ -243,6 +286,10 @@ impl TodoStore {
     pub fn reorder(&self, id: &str, direction: i32) -> Result<TodoItem, String> {
         if direction != -1 && direction != 1 {
             return Err("Direction must be -1 or 1".to_string());
+        }
+        // 只读状态下先拒绝，避免改动内存里的顺序后保存失败、界面与磁盘不一致。
+        if let Some(issue) = self.load_error.as_ref().filter(|issue| issue.is_readonly()) {
+            return Err(issue.message.clone());
         }
         let mut data = self.data.lock().map_err(|e| e.to_string())?;
         let index = data
@@ -611,35 +658,43 @@ impl TodoStore {
         fs::write(path, content).map_err(|e| format!("Could not export tasks: {e}"))
     }
 
+    /// 选择文件后、真正覆盖前的预览。只读取并校验文件，不改动现有数据。
+    pub fn import_preview(&self, path: &std::path::Path) -> Result<TodoImportPreview, String> {
+        // 只读模式下导入不可能成功，提前报告原因，别让用户确认完才失败。
+        if let Some(issue) = self.load_error.as_ref().filter(|issue| issue.is_readonly()) {
+            return Err(issue.message.clone());
+        }
+        let imported = read_import_file(path)?;
+        let data = self.data.lock().map_err(|e| e.to_string())?;
+        Ok(TodoImportPreview {
+            path: path.to_string_lossy().into_owned(),
+            imported_items: imported.items.len(),
+            current_items: data
+                .items
+                .iter()
+                .filter(|item| item.deleted_at.is_none())
+                .count(),
+            current_deleted: data
+                .items
+                .iter()
+                .filter(|item| item.deleted_at.is_some())
+                .count(),
+        })
+    }
+
+    /// 整份替换现有待办。调用方必须先让用户确认（见 [`Self::import_preview`]）。
     pub fn import_from(&self, path: &std::path::Path) -> Result<(), String> {
-        let raw = fs::read_to_string(path).map_err(|e| format!("Could not read tasks: {e}"))?;
-        let mut imported: TodoFile =
-            serde_json::from_str(&raw).map_err(|e| format!("Invalid todo export: {e}"))?;
-        let mut list_ids = HashSet::new();
-        for list in &imported.lists {
-            if list.id.trim().is_empty() || !list_ids.insert(list.id.clone()) {
-                return Err("Imported lists must have unique non-empty IDs".to_string());
-            }
+        // 只读模式下先给出真实原因：否则下一步备份可能先失败，把「本次运行不会保存」
+        // 误报成「备份失败」，用户会更难判断该怎么办。
+        if let Some(issue) = self.load_error.as_ref().filter(|issue| issue.is_readonly()) {
+            return Err(issue.message.clone());
         }
-        let mut item_ids = HashSet::new();
-        for item in &imported.items {
-            if item.id.trim().is_empty() || !item_ids.insert(item.id.clone()) {
-                return Err("Imported tasks must have unique non-empty IDs".to_string());
-            }
-            normalize_title(&item.title)?;
-            validate_datetime(&item.due_at)?;
-            validate_datetime(&item.remind_at)?;
-            // 引用校验必须在迁移之前：迁移会把悬空引用自愈成「无清单」，
-            // 先迁移的话这里就永远发现不了损坏的导入文件。
-            if !item.list_id.is_empty() && !imported.lists.iter().any(|l| l.id == item.list_id) {
-                return Err("An imported task references a missing list".to_string());
-            }
-        }
-        // 旧导出的文件里带内置收件箱清单，按当前版本归一化（移除该清单，
-        // 其下的任务改为「无清单」）。
-        migrate_file(&mut imported);
+        let imported = read_import_file(path)?;
         let mut data = self.data.lock().map_err(|e| e.to_string())?;
         let previous = data.clone();
+        // 覆盖前先复制一份现有数据：误选文件后仍能从备份找回。备份失败就放弃导入，
+        // 不能在没有退路的情况下覆盖用户数据。
+        crate::utils::storage::backup_before_overwrite(&self.file_path, "待办文件")?;
         *data = imported;
         self.save_with_rollback(&mut data, previous)
     }
@@ -746,6 +801,11 @@ impl TodoStore {
     }
 
     fn save_locked(&self, data: &TodoFile) -> Result<(), String> {
+        // 启动时读取失败：磁盘上的原文件可能完好，写回会把整份清单覆盖成内存里的
+        // 空数据。这里必须硬性拒绝（损坏已备份的提示不影响写入）。
+        if let Some(issue) = self.load_error.as_ref().filter(|issue| issue.is_readonly()) {
+            return Err(issue.message.clone());
+        }
         let content = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
         let temp = self
             .file_path
@@ -770,37 +830,98 @@ impl TodoStore {
     }
 }
 
-fn load_file(path: &PathBuf) -> TodoFile {
-    let mut file = match fs::read_to_string(path) {
-        Ok(raw) => match serde_json::from_str(&raw) {
-            Ok(file) => file,
-            Err(error) => {
-                // Keep malformed data recoverable instead of silently replacing
-                // it on the next write.
-                let backup = path.with_extension(format!(
-                    "json.corrupt.{}.bak",
-                    Utc::now().timestamp_millis()
-                ));
-                let _ = fs::rename(path, backup);
-                crate::utils::logger::log(
-                    "todo",
-                    &format!("invalid todo file moved aside: {error}"),
-                );
-                TodoFile {
-                    version: FILE_VERSION,
-                    lists: Vec::new(),
-                    items: Vec::new(),
-                }
-            }
-        },
-        Err(_) => TodoFile {
-            version: FILE_VERSION,
-            lists: Vec::new(),
-            items: Vec::new(),
-        },
+/// 读取并校验导入文件，返回可写入的完整数据；不触碰现有待办。
+fn read_import_file(path: &std::path::Path) -> Result<TodoFile, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("Could not read tasks: {e}"))?;
+    let mut imported: TodoFile =
+        serde_json::from_str(&raw).map_err(|e| format!("Invalid todo export: {e}"))?;
+    let mut list_ids = HashSet::new();
+    for list in &imported.lists {
+        if list.id.trim().is_empty() || !list_ids.insert(list.id.clone()) {
+            return Err("Imported lists must have unique non-empty IDs".to_string());
+        }
+    }
+    let mut item_ids = HashSet::new();
+    for item in &imported.items {
+        if item.id.trim().is_empty() || !item_ids.insert(item.id.clone()) {
+            return Err("Imported tasks must have unique non-empty IDs".to_string());
+        }
+        normalize_title(&item.title)?;
+        validate_datetime(&item.due_at)?;
+        validate_datetime(&item.remind_at)?;
+        // 引用校验必须在迁移之前：迁移会把悬空引用自愈成「无清单」，
+        // 先迁移的话这里就永远发现不了损坏的导入文件。
+        if !item.list_id.is_empty() && !imported.lists.iter().any(|l| l.id == item.list_id) {
+            return Err("An imported task references a missing list".to_string());
+        }
+    }
+    // 旧导出的文件里带内置收件箱清单，按当前版本归一化（移除该清单，
+    // 其下的任务改为「无清单」）。
+    migrate_file(&mut imported);
+    Ok(imported)
+}
+
+/// 读取待办文件，返回数据与「读取失败、禁止写回」的原因。
+///
+/// - 文件不存在：首次使用，空清单且可正常写入；
+/// - 内容损坏：把原文件旁置备份后从空清单开始，允许写入；
+/// - 读取失败（占用 / 权限 / IO 错误）：原文件可能完好，返回原因并进入只读，
+///   后续任何保存都会被 [`TodoStore::save_locked`] 拒绝。
+fn load_file(path: &PathBuf) -> (TodoFile, Option<crate::utils::storage::LoadIssue>) {
+    let raw = match crate::utils::storage::read_file(path, "待办文件") {
+        crate::utils::storage::ReadFile::Missing => return (empty_file(), None),
+        crate::utils::storage::ReadFile::Failed { message } => {
+            return (
+                empty_file(),
+                Some(crate::utils::storage::LoadIssue::readonly(message)),
+            )
+        }
+        crate::utils::storage::ReadFile::Corrupt => {
+            return corrupt_fallback(path, "待办文件不是合法 UTF-8")
+        }
+        crate::utils::storage::ReadFile::Read(raw) => raw,
+    };
+    let mut file = match serde_json::from_str(&raw) {
+        Ok(file) => file,
+        Err(error) => return corrupt_fallback(path, &format!("invalid todo file: {error}")),
     };
     migrate_file(&mut file);
-    file
+    (file, None)
+}
+
+/// 内容损坏时先把原文件旁置备份，再从空清单开始。
+/// 备份失败时原文件仍占着原路径，必须改为只读并返回原因。
+fn corrupt_fallback(
+    path: &PathBuf,
+    detail: &str,
+) -> (TodoFile, Option<crate::utils::storage::LoadIssue>) {
+    match crate::utils::storage::backup_corrupt_file(path, "待办文件") {
+        Ok(backup) => {
+            crate::utils::logger::log("todo", &format!("{detail} (backup: {})", backup.display()));
+            let backup_name = backup
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| backup.display().to_string());
+            (
+                empty_file(),
+                Some(crate::utils::storage::LoadIssue::info(format!(
+                    "待办文件内容损坏，已备份为 {backup_name}，本次从空清单开始；可从备份文件恢复"
+                ))),
+            )
+        }
+        Err(message) => (
+            empty_file(),
+            Some(crate::utils::storage::LoadIssue::readonly(message)),
+        ),
+    }
+}
+
+fn empty_file() -> TodoFile {
+    TodoFile {
+        version: FILE_VERSION,
+        lists: Vec::new(),
+        items: Vec::new(),
+    }
 }
 
 /// 把任意历史版本的数据文件归一化到当前 `FILE_VERSION`，并顺带自愈悬空引用。
@@ -935,14 +1056,14 @@ fn validate_datetime(value: &Option<String>) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_datetime_value(value: serde_json::Value) -> Result<Option<String>, String> {
+fn parse_datetime_value(value: Option<serde_json::Value>) -> Result<Option<String>, String> {
     match value {
-        serde_json::Value::Null => Ok(None),
-        serde_json::Value::String(value) => {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(value)) => {
             validate_datetime(&Some(value.clone()))?;
             Ok(Some(value))
         }
-        _ => Err("日期必须使用 ISO 8601 格式".to_string()),
+        Some(_) => Err("日期必须使用 ISO 8601 格式".to_string()),
     }
 }
 
@@ -1089,9 +1210,91 @@ mod tests {
                 file_path: path.clone(),
                 data: Mutex::new(data),
                 next_id: AtomicU64::new(1),
+                load_error: None,
             },
             path,
         )
+    }
+
+    /// 内容损坏时先旁置备份、再从空清单开始：备份成功才允许写入。
+    #[test]
+    fn corrupt_file_is_backed_up_before_starting_empty() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitaire-todo-corrupt-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("todos.json");
+        fs::write(&path, "{ this is not json").unwrap();
+
+        let (file, load_error) = load_file(&path);
+
+        assert!(file.items.is_empty());
+        assert!(
+            load_error
+                .as_ref()
+                .map_or(true, |issue| !issue.is_readonly()),
+            "备份成功时应允许后续写入"
+        );
+        assert!(
+            load_error
+                .as_ref()
+                .is_some_and(|issue| issue.message.contains("已备份")),
+            "损坏后必须给用户一条可展示的备份提示"
+        );
+        assert!(!path.exists(), "损坏的原文件应已移走");
+        let backups: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".bak-"))
+            .collect();
+        assert_eq!(backups.len(), 1, "必须留下一份可恢复的备份");
+        assert_eq!(
+            fs::read_to_string(backups[0].path()).unwrap(),
+            "{ this is not json",
+            "备份内容必须与原文件一致"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 文件存在但读不出来（占用 / 权限 / IO）时，绝不能当成空清单继续写入：
+    /// 任何保存都必须被拒绝，磁盘上的原文件保持原样。
+    #[test]
+    fn unreadable_file_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitaire-todo-unreadable-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        // 用目录占位模拟「文件在、但读取失败」。
+        let path = dir.join("todos.json");
+        fs::create_dir_all(&path).unwrap();
+
+        // 走真实构造器，确保 load_error 确实从 load_file 传进 store。
+        let store = TodoStore::from_path(path.clone());
+        assert!(store.data.lock().unwrap().items.is_empty());
+        let reason = store
+            .load_error
+            .as_ref()
+            .expect("读取失败必须报告原因，而不是当成空清单");
+        assert!(
+            reason.is_readonly(),
+            "读取失败必须进入只读，而不是当成空清单"
+        );
+        assert!(
+            reason.message.contains("读取失败"),
+            "错误信息应说明读取失败: {}",
+            reason.message
+        );
+
+        let error = store.create(test_input("新任务", "")).unwrap_err();
+        assert!(
+            error.contains("不会保存"),
+            "保存应被拒绝并说明原因: {error}"
+        );
+        assert!(path.is_dir(), "原文件位置不能被改写或删除");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1283,6 +1486,112 @@ mod tests {
         let _ = fs::remove_file(input_path);
     }
 
+    /// 导入预览只做统计，不能在用户确认前改动任何现有数据。
+    #[test]
+    fn import_preview_reports_scope_without_touching_data() {
+        let (store, store_path) = test_store(Vec::new());
+        store.create(test_input("现有任务", "")).unwrap();
+        let trashed = store.create(test_input("回收站任务", "")).unwrap();
+        store.delete(&trashed.id).unwrap();
+
+        let input_path = write_import_file(vec![test_item("imported", 1)]);
+        let preview = store.import_preview(&input_path).unwrap();
+
+        assert_eq!(preview.imported_items, 1);
+        assert_eq!(preview.current_items, 1);
+        assert_eq!(preview.current_deleted, 1);
+        // 预览阶段现有任务与回收站都必须原样保留。
+        assert_eq!(store.list(true, None).unwrap().len(), 1);
+        assert_eq!(store.deleted().unwrap().len(), 1);
+
+        let _ = fs::remove_file(store_path);
+        let _ = fs::remove_file(input_path);
+    }
+
+    /// 整份替换前必须留下现有数据的备份，误选文件后还能找回原任务。
+    #[test]
+    fn import_backs_up_existing_file_before_replacing() {
+        let (store, store_path) = test_store(Vec::new());
+        store.create(test_input("原任务", "")).unwrap();
+        let original = fs::read_to_string(&store_path).unwrap();
+
+        let input_path = write_import_file(vec![test_item("imported", 1)]);
+        store.import_from(&input_path).unwrap();
+
+        let prefix = format!("{}.bak-", store_path.file_name().unwrap().to_string_lossy());
+        let backup = fs::read_dir(store_path.parent().unwrap())
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .find(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+            .expect("覆盖前必须生成备份文件");
+        assert_eq!(fs::read_to_string(backup.path()).unwrap(), original);
+
+        let items = store.list(true, None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, "imported");
+
+        let _ = fs::remove_file(store_path);
+        let _ = fs::remove_file(input_path);
+        let _ = fs::remove_file(backup.path());
+    }
+
+    /// 备份失败时宁可放弃导入，也不能在没有退路的情况下覆盖现有数据。
+    #[test]
+    fn import_aborts_when_backup_fails() {
+        let (store, store_path) = test_store(Vec::new());
+        // 用目录占位让 `fs::copy` 备份失败（Windows 上无法复制目录）。
+        fs::create_dir_all(&store_path).unwrap();
+
+        let input_path = write_import_file(vec![test_item("imported", 1)]);
+        let error = store.import_from(&input_path).unwrap_err();
+        assert!(error.contains("备份"), "错误信息应说明备份失败: {error}");
+        // 导入文件里的任务绝不能被写入。
+        assert!(store.list(true, None).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(store_path);
+        let _ = fs::remove_file(input_path);
+    }
+
+    /// 只读模式下导入应直接报告读取失败原因，而不是在备份阶段报一个误导性的错误。
+    #[test]
+    fn import_in_read_only_mode_reports_the_storage_reason() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitaire-todo-import-readonly-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let path = dir.join("todos.json");
+        // 用目录占位模拟「文件在、但读取失败」。
+        fs::create_dir_all(&path).unwrap();
+        let store = TodoStore::from_path(path.clone());
+        let input_path = write_import_file(vec![test_item("imported", 1)]);
+
+        let error = store.import_from(&input_path).unwrap_err();
+        assert!(
+            error.contains("不会保存"),
+            "应报告只读原因而不是备份失败: {error}"
+        );
+        // 预览阶段也要拒绝，避免用户确认完才发现无法写入。
+        assert!(store.import_preview(&input_path).is_err());
+        assert!(store.list(true, None).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_file(input_path);
+    }
+
+    fn write_import_file(items: Vec<TodoItem>) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "levitaire-todo-import-{}.json",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let file = TodoFile {
+            version: FILE_VERSION,
+            lists: Vec::new(),
+            items,
+        };
+        fs::write(&path, serde_json::to_string(&file).unwrap()).unwrap();
+        path
+    }
+
     fn test_list(id: &str, name: &str) -> TodoList {
         TodoList {
             id: id.to_string(),
@@ -1355,6 +1664,57 @@ mod tests {
         let _ = fs::remove_file(path);
     }
 
+    /// 反序列化必须区分「字段省略」与「显式 null」，否则清空截止/提醒时间会失效。
+    #[test]
+    fn update_input_keeps_null_apart_from_omitted() {
+        let omitted: UpdateTodoInput = serde_json::from_str(r#"{"title":"x"}"#).unwrap();
+        assert_eq!(omitted.due_at, None);
+        assert_eq!(omitted.remind_at, None);
+
+        let cleared: UpdateTodoInput =
+            serde_json::from_str(r#"{"dueAt":null,"remindAt":null}"#).unwrap();
+        assert_eq!(cleared.due_at, Some(None));
+        assert_eq!(cleared.remind_at, Some(None));
+
+        let updated: UpdateTodoInput =
+            serde_json::from_str(r#"{"dueAt":"2026-02-01T09:00:00Z"}"#).unwrap();
+        assert_eq!(
+            updated.due_at,
+            Some(Some(serde_json::json!("2026-02-01T09:00:00Z")))
+        );
+        assert_eq!(updated.remind_at, None);
+
+        // Tauri 命令参数走 from_value（JSON Value 反序列化器），这条路径同样要保留 null。
+        let from_value: UpdateTodoInput =
+            serde_json::from_value(serde_json::json!({ "dueAt": null, "remindAt": null })).unwrap();
+        assert_eq!(from_value.due_at, Some(None));
+        assert_eq!(from_value.remind_at, Some(None));
+    }
+
+    /// 端到端：清空截止/提醒时间应真正落到存储里。
+    #[test]
+    fn update_clears_due_and_remind_when_null() {
+        let (store, path) = test_store(Vec::new());
+        let mut input = test_input("带时间", "");
+        input.due_at = Some("2026-02-01T09:00:00Z".to_string());
+        input.remind_at = Some("2026-02-01T08:30:00Z".to_string());
+        let item = store.create(input).unwrap();
+        assert!(item.due_at.is_some() && item.remind_at.is_some());
+
+        let update: UpdateTodoInput =
+            serde_json::from_str(r#"{"dueAt":null,"remindAt":null}"#).unwrap();
+        let updated = store.update(&item.id, update).unwrap();
+        assert_eq!(updated.due_at, None);
+        assert_eq!(updated.remind_at, None);
+        assert_eq!(updated.reminder_fired_at, None);
+
+        // 落盘结果同样为空。
+        let (file, _) = load_file(&path);
+        assert_eq!(file.items[0].due_at, None);
+        assert_eq!(file.items[0].remind_at, None);
+        let _ = fs::remove_file(path);
+    }
+
     /// 走真实文件读入：验证「旧版本写出的 v2 文件」经 serde 反序列化后能被正确迁移。
     /// 只测 migrate_file 会漏掉字段名/缺省值对不上的情况。
     #[test]
@@ -1378,8 +1738,9 @@ mod tests {
         });
         fs::write(&path, serde_json::to_string(&legacy).unwrap()).unwrap();
 
-        let file = load_file(&path);
+        let (file, load_error) = load_file(&path);
 
+        assert!(load_error.is_none());
         assert_eq!(file.version, FILE_VERSION);
         assert_eq!(file.lists.len(), 1);
         assert_eq!(file.lists[0].id, "list-1");

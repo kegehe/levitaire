@@ -11,7 +11,6 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 tauri = { version = "2", features = ["protocol-asset", "tray-icon"] }
-tauri-plugin-shell = "2"
 tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 # 安装前复核本地缓存安装包的签名。tauri-plugin-updater 公开的 Update::install 不验签
@@ -42,7 +41,18 @@ reqwest-0-13 = { package = "reqwest", version = "0.13", default-features = false
 tokio = { version = "1", features = ["rt", "macros"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 futures-util = "0.3"
-image = { version = "0.25", default-features = false, features = ["png", "gif", "jpeg", "bmp"] }
+# 与 shelf::thumb::media_kind 的 "image" 分支基本对齐：
+# PNG/JPEG/GIF/BMP/WebP/TIFF/ICO 由此解码；AVIF 在 0.25 只有 avif-native（dav1d 原生库）
+# 能解码，不开该特性，改由 Shell 缩略图兜底（见 shelf/thumb.rs）。
+image = { version = "0.25", default-features = false, features = [
+    "png",
+    "gif",
+    "jpeg",
+    "bmp",
+    "webp",
+    "tiff",
+    "ico",
+] }
 sysinfo = { version = "0.32", default-features = false, features = ["system", "disk", "network"] }
 thiserror = "1"
 ort = { version = "2.0.0-rc.12", default-features = false, features = ["load-dynamic", "ndarray", "api-24", "std", "tracing"] }

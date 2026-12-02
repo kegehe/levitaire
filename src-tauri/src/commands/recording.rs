@@ -250,6 +250,7 @@ pub async fn save_gif(
                 .and_then(|e| e.to_str())
                 .unwrap_or("gif");
             let full_path = super::media_filename::unique_path(dir, "recording", ext);
+            ensure_outside_recording_temp(&full_path)?;
             tokio::task::spawn_blocking(move || {
                 std::fs::write(&full_path, &bytes).map_err(|e| format!("写入文件失败: {}", e))?;
                 Ok(true)
@@ -279,8 +280,7 @@ pub async fn save_video_file(
     let source = source
         .canonicalize()
         .map_err(|e| format!("读取视频文件失败: {}", e))?;
-    let recording_temp_dir = std::env::temp_dir()
-        .join("levitaire-recording")
+    let recording_temp_dir = crate::recording::temp_dir()
         .canonicalize()
         .map_err(|e| format!("读取录屏临时目录失败: {}", e))?;
     if !source.starts_with(&recording_temp_dir) {
@@ -297,6 +297,7 @@ pub async fn save_video_file(
                 .and_then(|e| e.to_str())
                 .unwrap_or("mp4");
             let target = super::media_filename::unique_path(dir, "recording", ext);
+            ensure_outside_recording_temp(&target)?;
             tokio::task::spawn_blocking(move || {
                 std::fs::copy(&source, &target).map_err(|e| format!("写入文件失败: {}", e))?;
                 Ok(true)

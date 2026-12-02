@@ -619,18 +619,32 @@ async fn run_silent_download(app: AppHandle, update: Update) -> Result<(), Strin
 // ── 安装包落盘缓存 ───────────────────────────────────────────────
 //
 // 静默下载把「下载」与「安装」拆成了两个时间点，中间隔着用户点击、甚至一次重启，
-// 所以安装包必须落盘而不是留在内存里。目录与 config.json / 便签图片同一个数据根：
-// `%APPDATA%/levitaire/updates`。
+// 所以安装包必须落盘而不是留在内存里。安装包是几十 MB 的二进制，放在
+// `%LOCALAPPDATA%/levitaire/updates`（**不进 Roaming**：域漫游配置 / FSLogix
+// 会把它同步到服务器）。旧版本放在 `%APPDATA%/levitaire/updates`，首次使用时搬过来。
 //
 // 缓存的可信度：`pending-*.exe` 只由 `store_package` 产生 —— 先写 `.part` 再 rename，
 // 所以这个文件名一旦出现就一定是完整文件；安装前还会用官方签名再复核一次
 // （见 `verify_package`），校验不过就删掉缓存重新下载。
 
+/// 缓存在 Local 根下的子目录名。
+///
+/// 系统清理的内置规则（`updater-cache`）按同一路径扫描，所以两边共用这个常量 ——
+/// 改名时规则表不会悄悄指向一个空目录（守卫 `updater_cache_rule_points_at_the_actual_cache_dir`）。
+pub(crate) const CACHE_SUBDIR: &str = "updates";
+
 fn cache_dir() -> PathBuf {
-    dirs::data_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("levitaire")
-        .join("updates")
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| crate::utils::paths::migrate_to_local(CACHE_SUBDIR).active)
+        .clone()
+}
+
+/// 启动时后台预热：触发旧 Roaming 缓存目录的迁移。
+///
+/// 联网检查失败时（离线 / 被墙）updater 不会碰缓存目录，不能等首次用到再搬，
+/// 否则旧 Roaming 里的 `pending-*.exe` 既搬不过来、也清不掉（系统清理只扫 Local）。
+pub(crate) fn ensure_cache_migrated() {
+    let _ = cache_dir();
 }
 
 /// 缓存文件名。版本号既是唯一的版本标识，也是跨重启复用同一份包的依据。

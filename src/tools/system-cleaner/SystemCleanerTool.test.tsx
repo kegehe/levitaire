@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { emitMockEvent } from "../../test/tauri-mock";
@@ -41,7 +41,7 @@ const TEMP_RULE = {
   strategy: { kind: "purgeContents", olderThanDays: 7 },
 };
 
-/** 第三条规则：只在「确认条期间改勾选」那条用例里用得上（充当"从没扫过"的那一项）。 */
+/** 第三条规则：只在「确认期间改勾选」那条用例里用得上（充当"从没扫过"的那一项）。 */
 const CACHE_RULE = {
   id: "browser-cache",
   name: "浏览器缓存",
@@ -128,6 +128,60 @@ async function openFold(name: RegExp) {
     fireEvent.click(screen.getByRole("button", { name }));
     await Promise.resolve();
   });
+}
+
+const QUARANTINE_ENTRIES = [
+  {
+    id: "q-1",
+    jobId: "job-1",
+    seq: 1,
+    originalPath: "C:\\Users\\me\\AppData\\Local\\OldData",
+    size: 3 * 1024 ** 3,
+    movedAt: "2026-11-20T10:00:00+08:00",
+    source: "rule",
+    isUserData: true,
+    isDir: true,
+    partial: false,
+  },
+  {
+    id: "q-2",
+    jobId: "job-1",
+    seq: 2,
+    originalPath: "C:\\Windows\\Temp\\Cache",
+    size: 1024 ** 3,
+    movedAt: "2026-11-20T10:00:00+08:00",
+    source: "rule",
+    isUserData: false,
+    isDir: true,
+    partial: false,
+  },
+];
+
+/** 挂载并展开隔离区，等清单落地。 */
+async function mountQuarantinePanel() {
+  stubCommands({ disk_cleanup_quarantine_list: () => QUARANTINE_ENTRIES });
+  await mount();
+  await act(async () => {
+    for (let i = 0; i < 4; i += 1) await Promise.resolve();
+  });
+  await openFold(/隔离区/);
+  await screen.findByText("C:\\Users\\me\\AppData\\Local\\OldData");
+}
+
+/** 已发出的隔离区永久删除命令（单条与全部都算）。 */
+function purgeCommandCalls() {
+  return mockInvoke.mock.calls.filter(
+    ([command]) =>
+      command === "disk_cleanup_quarantine_purge" ||
+      command === "disk_cleanup_quarantine_purge_all",
+  );
+}
+
+/** 已发出的「放入隔离区」命令（按命令名过滤，避免把「没被调用」写成参数不匹配）。 */
+function quarantineCommandCalls() {
+  return mockInvoke.mock.calls.filter(
+    ([command]) => command === "disk_cleanup_quarantine_discovery",
+  );
 }
 
 /** 推一份「扫描完成（ready）」的状态快照：只有报告列表是变化的。 */
@@ -229,6 +283,33 @@ describe("SystemCleanerTool", () => {
     expect(screen.getByText("需确认")).toBeInTheDocument();
   });
 
+  it("启动维护期间显示维护提示并暂停发起新操作", async () => {
+    await mount();
+    await pushStatus({
+      jobId: null,
+      phase: "idle",
+      dryRun: false,
+      currentRule: null,
+      progress: null,
+      reports: [],
+      totals: {},
+      advice: [],
+      ledger: LEDGER,
+      discoveries: [],
+      error: null,
+      rulesError: null,
+      maintenance: true,
+    });
+
+    // 维护不改变 phase，但界面不能显示成空闲：否则用户点按钮会被后端拒绝
+    expect(screen.getByText("正在整理隔离区，请稍候…")).toBeInTheDocument();
+    // 维护没有可取消的任务，不能出现「取消」
+    expect(screen.queryByRole("button", { name: "取消" })).toBeNull();
+    // 常规的扫描 / 清理入口在维护期间不出现
+    expect(screen.queryByRole("button", { name: "重新扫描" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "清理所选项目" })).toBeNull();
+  });
+
   it("空间账目分栏：「可立即释放」与「隔离区暂存」分开显示", async () => {
     await mount();
     await pushStatus({
@@ -322,7 +403,7 @@ describe("SystemCleanerTool", () => {
     expect(start.disabled).toBe(false);
   });
 
-  it("确认条挂在那儿时再勾一项：确认作废（否则没扫过的项能借「确认执行」被删掉）", async () => {
+  it("确认期间勾选变了：确认作废（否则没扫过的项能借「确认执行」被删掉）", async () => {
     // 多一条规则：默认勾的临时文件、需确认的回收站、以及从没扫过的浏览器缓存
     stubCommands({
       disk_cleanup_rules: () => ({
@@ -336,7 +417,7 @@ describe("SystemCleanerTool", () => {
     await mount();
     await pushReports([ruleReport("temp-user"), ruleReport("recycle-bin")]);
 
-    // 勾上回收站（两项都已扫过），点清理 → 后端要确认，确认条出现
+    // 勾上回收站（两项都已扫过），点清理 → 后端要确认，确认弹窗出现
     await act(async () => {
       fireEvent.click(screen.getByRole("checkbox", { name: /回收站/ }));
       await Promise.resolve();
@@ -349,7 +430,7 @@ describe("SystemCleanerTool", () => {
     expect(screen.getByText("内容不可恢复")).toBeInTheDocument();
 
     // 再勾上从没扫描过的浏览器缓存：「确认执行」发的是**此刻**的勾选，
-    // 所以确认条必须跟着作废，否则它会跟着一起被删，而界面上从没预览过它。
+    // 所以确认必须跟着作废（这里直接改状态绕过模态遮罩），否则它会跟着一起被删。
     await act(async () => {
       fireEvent.click(screen.getByRole("checkbox", { name: /浏览器缓存/ }));
       await Promise.resolve();
@@ -398,7 +479,7 @@ describe("SystemCleanerTool", () => {
     expect(screen.getByRole("button", { name: "全选" })).toBeInTheDocument();
   });
 
-  it("「全选」也要作废确认条：它会把没扫过的项一起带上", async () => {
+  it("「全选」同样作废确认：它会把没扫过的项一起带上", async () => {
     stubCommands({
       disk_cleanup_rules: () => ({
         rules: [TEMP_RULE, RECYCLE_BIN_RULE, CACHE_RULE],
@@ -423,7 +504,7 @@ describe("SystemCleanerTool", () => {
     expect(screen.getByText("内容不可恢复")).toBeInTheDocument();
 
     // 全选把从没扫描过的「浏览器缓存」也勾上了 —— 与单项勾选同一条纪律：
-    // 确认条必须作废，否则「确认执行」会连带删掉一个从没预览过的项。
+    // 确认必须作废，否则「确认执行」会连带删掉一个从没预览过的项。
     await act(async () => {
       fireEvent.click(screen.getByRole("button", { name: "全选" }));
       await Promise.resolve();
@@ -482,6 +563,9 @@ describe("SystemCleanerTool", () => {
     });
     expect(confirm.disabled).toBe(true);
     expect(screen.getByText(/当前有任务在进行中/)).toBeInTheDocument();
+    // 禁用原因也要进无障碍描述，否则读屏只知道"点不了"、不知道为什么
+    const dialog = screen.getByRole("alertdialog", { name: "内容不可恢复" });
+    expect(dialog).toHaveAccessibleDescription(/当前有任务在进行中/);
   });
 
   it("不可恢复项要确认一次，确认后才带 confirmedUnrecoverable 再发一次", async () => {
@@ -514,7 +598,7 @@ describe("SystemCleanerTool", () => {
     expect(startCalls).toHaveLength(1);
     expect(startCalls[0].confirmedUnrecoverable).toBe(false);
 
-    // 出现确认条，而不是红字报错
+    // 出现确认弹窗，而不是红字报错
     expect(screen.getByText("内容不可恢复")).toBeInTheDocument();
     expect(screen.queryByText(/内容不可恢复，需要你确认/)).toBeInTheDocument();
 
@@ -525,8 +609,217 @@ describe("SystemCleanerTool", () => {
     });
     expect(startCalls).toHaveLength(2);
     expect(startCalls[1].confirmedUnrecoverable).toBe(true);
-    // 确认条收起
+    // 确认弹窗收起
     expect(screen.queryByText("内容不可恢复")).not.toBeInTheDocument();
+  });
+
+  it("需要确认时用统一确认弹窗（遮罩层），而不是挂在滚动区末尾", async () => {
+    // 面板内容通常超出窗口高度：内联在滚动区末尾的确认条会落在视野外，
+    // 用户点完按钮看不到任何变化。确认必须走覆盖层，滚动位置不影响它是否可见。
+    stubCommands({
+      disk_cleanup_start: () => {
+        throw new Error("以下清理项的内容不可恢复，需要你确认：回收站");
+      },
+    });
+    await mount();
+    await pushReports([ruleReport("temp-user"), ruleReport("recycle-bin")]);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("checkbox", { name: /回收站/ }));
+      await Promise.resolve();
+    });
+    const start = screen.getByRole("button", { name: "清理所选项目" });
+    await act(async () => {
+      fireEvent.click(start);
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const dialog = screen.getByRole("alertdialog", { name: "内容不可恢复" });
+    expect(dialog).toHaveAttribute("aria-modal", "true");
+    // 不在滚动容器里 —— 否则仍可能被滚出视野
+    expect(dialog.closest(".cleaner-scroll")).toBeNull();
+    expect(dialog.closest(".confirm-dialog-veil")).not.toBeNull();
+    expect(screen.getByRole("button", { name: "确认执行" })).toBeInTheDocument();
+    // 后果说明要挂在弹窗上，读屏能听到；不能只有标题
+    expect(dialog).toHaveAccessibleDescription(/不会被放进隔离区/);
+  });
+
+  it("用户数据目录放入隔离区同样走确认弹窗，确认后才带 confirmUserData 发请求", async () => {
+    await mount();
+    await pushDiscovery({
+      jobId: "9",
+      phase: "done",
+      volume: "C:\\",
+      reportDepth: 4,
+      dirsVisited: 10,
+      current: null,
+      unreadableDirs: 0,
+      entries: [
+        {
+          id: "d-000000000000003",
+          path: "C:\\Users\\me\\AppData\\Local\\OldData",
+          bytes: 2 * 1024 * 1024 * 1024,
+          files: 300,
+          deltaBytes: null,
+          deltaDays: null,
+          isUserData: true,
+          newestMtime: 0,
+        },
+      ],
+      baselineAt: null,
+      baselineDays: null,
+      lastSnapshotAt: null,
+      error: null,
+    });
+    await openFold(/空间分析/);
+
+    const trigger = screen.getByRole("button", { name: "放入隔离区" });
+    // jsdom 的 fireEvent.click 不移动焦点；真浏览器里点击会把焦点给按钮
+    trigger.focus();
+    await act(async () => {
+      fireEvent.click(trigger);
+      await Promise.resolve();
+    });
+
+    const dialog = screen.getByRole("alertdialog", { name: "这是用户数据目录" });
+    expect(dialog.closest(".cleaner-scroll")).toBeNull();
+    expect(dialog.textContent).toContain("C:\\Users\\me\\AppData\\Local\\OldData");
+    // 确认之前不发请求
+    expect(quarantineCommandCalls()).toHaveLength(0);
+
+    // 取消后焦点回到触发按钮，键盘用户不用从窗口开头重新 Tab
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+
+    // 重新打开并确认：确认后才发出请求，且必须带 confirmUserData: true
+    await act(async () => {
+      fireEvent.click(trigger);
+      await Promise.resolve();
+    });
+    const reopened = screen.getByRole("alertdialog", { name: "这是用户数据目录" });
+    await act(async () => {
+      fireEvent.click(within(reopened).getByRole("button", { name: "确认放入隔离区" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(quarantineCommandCalls()).toHaveLength(1);
+    expect(quarantineCommandCalls()[0][1]).toEqual({
+      discoveryId: "d-000000000000003",
+      confirmUserData: true,
+    });
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+  });
+
+  it("前端判为非用户数据、后端仍拒绝时，补一次确认弹窗（后端是最终裁决）", async () => {
+    stubCommands({
+      disk_cleanup_quarantine_discovery: (args) => {
+        if (!args?.confirmUserData) throw new Error("该目录落在用户数据目录之内，请确认");
+        return null;
+      },
+    });
+    await mount();
+    await pushDiscovery({
+      jobId: "9",
+      phase: "done",
+      volume: "C:\\",
+      reportDepth: 4,
+      dirsVisited: 10,
+      current: null,
+      unreadableDirs: 0,
+      entries: [
+        {
+          id: "d-000000000000004",
+          path: "C:\\Users\\me\\AppData\\Local\\MaybeUserData",
+          bytes: 1024,
+          files: 2,
+          deltaBytes: null,
+          deltaDays: null,
+          isUserData: false,
+          newestMtime: 0,
+        },
+      ],
+      baselineAt: null,
+      baselineDays: null,
+      lastSnapshotAt: null,
+      error: null,
+    });
+    await openFold(/空间分析/);
+
+    // 前端以为不是用户数据 → 直接发请求；后端否决，转成确认弹窗而不是红字
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "放入隔离区" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(quarantineCommandCalls()).toHaveLength(1);
+    expect(quarantineCommandCalls()[0][1]).toMatchObject({ confirmUserData: false });
+    const dialog = screen.getByRole("alertdialog", { name: "这是用户数据目录" });
+
+    await act(async () => {
+      fireEvent.click(within(dialog).getByRole("button", { name: "确认放入隔离区" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(quarantineCommandCalls()).toHaveLength(2);
+    expect(quarantineCommandCalls()[1][1]).toMatchObject({ confirmUserData: true });
+  });
+
+  it("放入隔离区成功时清掉上一次失败的红字（否则会被读成本次失败）", async () => {
+    let shouldFail = true;
+    stubCommands({
+      disk_cleanup_quarantine_discovery: () => {
+        if (shouldFail) throw new Error("临时失败");
+        return null;
+      },
+    });
+    await mount();
+    await pushDiscovery({
+      jobId: "9",
+      phase: "done",
+      volume: "C:\\",
+      reportDepth: 4,
+      dirsVisited: 10,
+      current: null,
+      unreadableDirs: 0,
+      entries: [
+        {
+          id: "d-000000000000005",
+          path: "C:\\Windows\\Temp\\StaleCache",
+          bytes: 1024,
+          files: 2,
+          deltaBytes: null,
+          deltaDays: null,
+          isUserData: false,
+          newestMtime: 0,
+        },
+      ],
+      baselineAt: null,
+      baselineDays: null,
+      lastSnapshotAt: null,
+      error: null,
+    });
+    await openFold(/空间分析/);
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "放入隔离区" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText(/临时失败/)).toBeInTheDocument();
+
+    // 第二次成功：新动作开始时必须把旧红字清掉
+    shouldFail = false;
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "放入隔离区" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/临时失败/)).not.toBeInTheDocument();
   });
 
   it("无边框窗口自带关闭入口（调 hide 命令，窗口只是藏起来）", async () => {
@@ -762,5 +1055,146 @@ describe("SystemCleanerTool", () => {
 
     expect(screen.getByText(/目标：本次没有可列出的目标/)).toBeInTheDocument();
     expect(ruleSize(/用户临时文件/)).toBe("未安装");
+  });
+
+  it("「清空隔离区」必须先确认：写明条数与用户数据条数，取消时不发 purge", async () => {
+    await mountQuarantinePanel();
+
+    fireEvent.click(screen.getByRole("button", { name: "清空隔离区" }));
+
+    const dialog = screen.getByRole("alertdialog", { name: "清空隔离区？" });
+    expect(dialog.textContent).toContain("2 个条目");
+    expect(dialog.textContent).toContain("1 个属于用户数据");
+    // 弹窗不在滚动区里：滚动位置不影响它是否可见
+    expect(dialog.closest(".cleaner-scroll")).toBeNull();
+    // 弹窗出现时还没删任何东西
+    expect(purgeCommandCalls()).toHaveLength(0);
+
+    // 取消：磁盘与清单都不动
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(purgeCommandCalls()).toHaveLength(0);
+
+    // 再次打开并确认，才真正发出清空
+    fireEvent.click(screen.getByRole("button", { name: "清空隔离区" }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "清空" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("disk_cleanup_quarantine_purge_all");
+  });
+
+  it("单条「彻底删除」必须先确认，取消时不会调用 purge", async () => {
+    await mountQuarantinePanel();
+
+    // 两行各有一个「彻底删除」，先处理第一条（用户数据）
+    fireEvent.click(screen.getAllByRole("button", { name: "彻底删除" })[0]);
+
+    const dialog = screen.getByRole("alertdialog", { name: "彻底删除这条内容？" });
+    expect(dialog.textContent).toContain("1 个条目");
+    expect(dialog.textContent).toContain("1 个属于用户数据");
+    expect(dialog.textContent).toContain("C:\\Users\\me\\AppData\\Local\\OldData");
+    expect(dialog.closest(".cleaner-scroll")).toBeNull();
+    expect(purgeCommandCalls()).toHaveLength(0);
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    expect(purgeCommandCalls()).toHaveLength(0);
+
+    fireEvent.click(screen.getAllByRole("button", { name: "彻底删除" })[0]);
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "永久删除" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("disk_cleanup_quarantine_purge", {
+      entryId: "q-1",
+    });
+  });
+
+  it("规则表加载失败时，审计日志与隔离区仍然可见（隔离区只留查看与恢复）", async () => {
+    stubCommands({
+      disk_cleanup_rules: () => ({ rules: [], rulesError: "规则表校验失败：红线前缀被改写" }),
+      disk_cleanup_quarantine_list: () => QUARANTINE_ENTRIES,
+      disk_cleanup_audit_list: () => [],
+    });
+    await mount();
+    await act(async () => {
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+
+    // 清理功能本身仍然被挡：失败提示必须还在
+    expect(screen.getByText("清理功能不可用")).toBeInTheDocument();
+    expect(screen.getByText(/规则表校验失败：红线前缀被改写/)).toBeInTheDocument();
+
+    // 审计入口在失败分支之外：展开后真的去读历史任务
+    await openFold(/审计日志/);
+    expect(mockInvoke).toHaveBeenCalledWith("disk_cleanup_audit_list");
+    expect(screen.getByText("还没有任何清理记录（扫描不写日志）。")).toBeInTheDocument();
+
+    // 隔离区清单能看，恢复入口保留；会改动磁盘的操作先收起来
+    await openFold(/隔离区/);
+    expect(screen.getByText(/OldData/)).toBeInTheDocument();
+    expect(screen.getAllByRole("button", { name: "恢复" })).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: "彻底删除" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "清空隔离区" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "添加目录…" })).toBeNull();
+  });
+
+  it("隔离区超过 20 条时给出「还有 N 条」与展开入口，第 21 条可操作", async () => {
+    // 25 条：首屏只列 20 条，剩下的既要有提示，也要真能展开出来操作。
+    const manyEntries = Array.from({ length: 25 }, (_, index) => ({
+      ...QUARANTINE_ENTRIES[1],
+      id: `q-${index + 1}`,
+      seq: index + 1,
+      originalPath: `C:\\Quarantine\\Item-${String(index + 1).padStart(2, "0")}`,
+    }));
+    stubCommands({ disk_cleanup_quarantine_list: () => manyEntries });
+    await mount();
+    await act(async () => {
+      for (let i = 0; i < 4; i += 1) await Promise.resolve();
+    });
+    await openFold(/隔离区/);
+
+    // 折叠行 badge 仍显示真实总数，而不是首屏渲染的条数
+    expect(screen.getByText(/25 条/)).toBeInTheDocument();
+    // 首屏 20 条，第 21 条还没有 DOM，但有明确提示与两个展开入口
+    expect(screen.getAllByRole("button", { name: "恢复" })).toHaveLength(20);
+    expect(screen.queryByText("C:\\Quarantine\\Item-21")).toBeNull();
+    expect(screen.getByText(/还有 5 条未显示/)).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "再显示 5 条" })).toBeInTheDocument();
+
+    // 「再显示」按步长增量展开：25 条一次就全出来了
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "再显示 5 条" }));
+      await Promise.resolve();
+    });
+    expect(screen.getAllByRole("button", { name: "恢复" })).toHaveLength(25);
+    expect(screen.queryByText(/还有 \d+ 条未显示/)).toBeNull();
+
+    // 「收起」回到首屏，提示与入口随之回来
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "收起" }));
+      await Promise.resolve();
+    });
+    expect(screen.getAllByRole("button", { name: "恢复" })).toHaveLength(20);
+    expect(screen.getByText(/还有 5 条未显示/)).toBeInTheDocument();
+
+    // 「显示全部」之后第 21 条出现，并且恢复入口真的能用
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "显示全部" }));
+      await Promise.resolve();
+    });
+    const row21 = screen.getByText("C:\\Quarantine\\Item-21").closest(".cleaner-quarantine-row");
+    expect(row21).not.toBeNull();
+    await act(async () => {
+      fireEvent.click(within(row21 as HTMLElement).getByRole("button", { name: "恢复" }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("disk_cleanup_quarantine_restore", {
+      entryId: "q-21",
+    });
   });
 });

@@ -149,7 +149,7 @@
       "name": "Levitaire 更新包缓存",
       "group": "cache",
       "tier": "L1",
-      "target": { "kind": "knownFolder", "folder": "roamingAppData", "relative": "levitaire\\updates" },
+      "target": { "kind": "knownFolder", "folder": "localAppData", "relative": "levitaire\\updates" },
       "strategy": { "kind": "purgeContents", "olderThanDays": 7 },
       "requiresAdmin": false,
       "defaultChecked": true,

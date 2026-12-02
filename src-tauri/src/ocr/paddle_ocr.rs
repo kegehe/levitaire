@@ -619,14 +619,45 @@ fn merge_boxes(boxes: &[TextBox]) -> Vec<TextBox> {
     merged
 }
 
-fn get_default_model_dir() -> Option<std::path::PathBuf> {
-    if let Ok(path) = std::env::var("LEVITAIRE_OCR_MODEL_DIR") {
-        let path = std::path::PathBuf::from(path);
-        if path.is_dir() {
-            return Some(path);
-        }
+/// 启动时后台预热：把旧 Roaming 里的模型目录搬到 Local。
+///
+/// 即使本次使用安装包内的模型，也要让旧目录离开漫游配置；放到后台线程执行，
+/// 避免在 setup 阶段同步复制数百 MB。
+pub(crate) fn ensure_model_dir_migrated() {
+    #[cfg(not(test))]
+    {
+        let _ = get_default_model_dir();
     }
-    dirs::data_dir().map(|p| p.join("levitaire").join("ocr"))
+}
+
+fn get_default_model_dir() -> Option<std::path::PathBuf> {
+    // 用例绝不能碰真实用户目录：生产分支会触发 Roaming → Local 的迁移，
+    // 跑一次 `cargo test` 就把开发机上几百 MB 的模型搬走是不可接受的。
+    // 需要模型的手动用例可以显式设置 LEVITAIRE_OCR_MODEL_DIR。
+    #[cfg(test)]
+    {
+        std::env::var("LEVITAIRE_OCR_MODEL_DIR")
+            .ok()
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir())
+    }
+    #[cfg(not(test))]
+    {
+        // 旧版本把模型解在 Roaming；模型动辄数百 MB，不能跟着漫游配置同步，
+        // 现在统一放 Local。先做迁移（旧目录不存在时只是一次 exists 检查），
+        // 即使本次走的是安装包内的模型目录，也能把旧模型清出 Roaming。
+        static MODEL_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let local = MODEL_DIR
+            .get_or_init(|| crate::utils::paths::migrate_to_local("ocr").active)
+            .clone();
+        if let Ok(path) = std::env::var("LEVITAIRE_OCR_MODEL_DIR") {
+            let path = std::path::PathBuf::from(path);
+            if path.is_dir() {
+                return Some(path);
+            }
+        }
+        Some(local)
+    }
 }
 
 // ─── 测试 ────────────────────────────────────────────────────────

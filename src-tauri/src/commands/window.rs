@@ -281,7 +281,7 @@ pub fn open_url(url: String) -> Result<(), String> {
 
 /// 获取开机自启动状态
 #[tauri::command]
-pub fn get_auto_start() -> bool {
+pub fn get_auto_start() -> crate::config::AutoStartStatus {
     crate::config::get_auto_start()
 }
 

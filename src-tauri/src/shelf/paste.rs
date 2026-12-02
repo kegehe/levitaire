@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use image::codecs::png::PngEncoder;
 use image::{ExtendedColorType, ImageEncoder};
-use windows::Win32::Foundation::{HGLOBAL, HANDLE};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
@@ -81,7 +81,8 @@ unsafe fn read_png_format() -> Option<Vec<u8>> {
 unsafe fn read_dib() -> Option<Vec<u8>> {
     let handle = GetClipboardData(CF_DIB).ok()?;
     let bytes = copy_global(handle)?;
-    if bytes.len() < std::mem::size_of::<BITMAPINFOHEADER>() || bytes.len() as u64 > MAX_OWNED_BYTES {
+    if bytes.len() < std::mem::size_of::<BITMAPINFOHEADER>() || bytes.len() as u64 > MAX_OWNED_BYTES
+    {
         return None;
     }
     let header = &*(bytes.as_ptr() as *const BITMAPINFOHEADER);
@@ -112,7 +113,11 @@ unsafe fn read_dib() -> Option<Vec<u8>> {
     }
     let mut rgba = vec![0u8; width as usize * height as usize * 4];
     for row in 0..height as usize {
-        let src_row = if top_down { row } else { height as usize - 1 - row };
+        let src_row = if top_down {
+            row
+        } else {
+            height as usize - 1 - row
+        };
         let src = &pixels[src_row * stride..src_row * stride + stride];
         for col in 0..width as usize {
             let dest = (row * width as usize + col) * 4;

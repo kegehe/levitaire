@@ -58,10 +58,20 @@
   font-size: 11px;
   line-height: 1.65;
   color: color-mix(in srgb, var(--color-fg) 62%, transparent);
+  /* 路径类长串也要在 264px 卡片里换行，不能把卡片撑破 */
+  overflow-wrap: anywhere;
 }
 
 .confirm-dialog-desc b {
   color: var(--color-fg);
+}
+
+/* 确认暂不可用的原因：压在按钮上方，说明"为什么点不了"（这是状态说明，不是报错） */
+.confirm-dialog-note {
+  margin: -4px 0 12px !important;
+  font-size: 10.5px;
+  line-height: 1.6;
+  color: var(--color-fg-muted);
 }
 
 .confirm-dialog-actions {
@@ -113,6 +123,26 @@
 
 .confirm-dialog-btn.is-confirm.is-danger:hover {
   background: color-mix(in srgb, var(--confirm-dialog-danger) 88%, black);
+}
+
+/* 确认暂不可用（有任务在跑等）：禁用态压过上面所有 hover 配色。
+   `:not(.is-danger)` 那两条 specificity 要够高，否则中性确认钮悬停时
+   仍会拿到品牌色底（0,4,0 的 `.is-confirm:not(.is-danger):hover`）。 */
+.confirm-dialog-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  transform: none;
+}
+
+.confirm-dialog-btn:disabled:hover,
+.confirm-dialog-btn.is-confirm:not(.is-danger):disabled,
+.confirm-dialog-btn.is-confirm:not(.is-danger):disabled:hover {
+  background: transparent;
+}
+
+/* 危险确认的禁用态保留红底（靠 opacity 变淡），不退回透明 */
+.confirm-dialog-btn.is-confirm.is-danger:disabled:hover {
+  background: var(--confirm-dialog-danger);
 }
 
 /* 危险色只在组件内部定义（亮/暗两套），不依赖使用方提供 */

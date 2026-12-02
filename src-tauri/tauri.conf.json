@@ -61,6 +61,7 @@
         "enable": true,
         "scope": [
           "$TEMP/levitaire-recording/**",
+          "$APPLOCALDATA/sticky-images/**",
           "$APPDATA/sticky-images/**"
         ]
       }

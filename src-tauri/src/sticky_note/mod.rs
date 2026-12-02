@@ -99,16 +99,24 @@ pub struct NoteStore {
     file_path: PathBuf,
     data: Mutex<NoteFile>,
     next_id: AtomicU64,
+    /// 启动时加载文件发现的问题。`readonly` 为 true 时原文件可能完好但读不出来，
+    /// 必须拒绝写回，避免用内存中的空便签列表覆盖用户数据。
+    load_error: Option<crate::utils::storage::LoadIssue>,
 }
 
 impl NoteStore {
     pub fn new() -> Self {
-        let file_path = Self::file_path();
-        let data = load_file(&file_path);
+        Self::from_path(Self::file_path())
+    }
+
+    /// 从指定路径加载；测试也走这里，确保 `new()` 的加载/只读传递逻辑被覆盖。
+    fn from_path(file_path: PathBuf) -> Self {
+        let (data, load_error) = load_file(&file_path);
         Self {
             file_path,
             data: Mutex::new(data),
             next_id: AtomicU64::new(1),
+            load_error,
         }
     }
 
@@ -118,6 +126,16 @@ impl NoteStore {
             .join("levitaire");
         let _ = fs::create_dir_all(&dir);
         dir.join("notes.json")
+    }
+
+    /// 启动时加载文件发现的问题及严重性。
+    ///
+    /// `readonly == true` 才表示**读取失败**、本次运行不能保存，界面必须显示成错误；
+    /// `false` 只是信息提示（如内容损坏已备份、本次从空列表开始），store 仍可正常写入。
+    pub fn load_issue(&self) -> Option<(String, bool)> {
+        self.load_error
+            .as_ref()
+            .map(|issue| (issue.message.clone(), issue.is_readonly()))
     }
 
     /// 全部便签（按创建时间升序，管理窗按此稳定排列）
@@ -275,6 +293,11 @@ impl NoteStore {
     }
 
     fn save_locked(&self, data: &NoteFile) -> Result<(), String> {
+        // 读取失败时原文件可能完好：写回会用空列表覆盖全部便签，必须硬性拒绝。
+        // （损坏已备份的提示不影响写入。）
+        if let Some(issue) = self.load_error.as_ref().filter(|issue| issue.is_readonly()) {
+            return Err(issue.message.clone());
+        }
         let content = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
         let temp = self
             .file_path
@@ -301,42 +324,76 @@ impl Default for NoteStore {
     }
 }
 
-fn load_file(path: &PathBuf) -> NoteFile {
-    match fs::read_to_string(path) {
-        Ok(raw) => match serde_json::from_str::<NoteFile>(&raw) {
-            Ok(mut file) => {
-                // 旧数据字段缺失时补齐默认值（serde default 字段已兜底，这里统一修正脏值）
-                file.version = file.version.max(1);
-                for note in &mut file.notes {
-                    note.color_id = normalize_color_id(&note.color_id);
-                    // 尺寸脏值（手改文件 / 换显示器后超界）在读取时就被夹回合法区间，
-                    // 否则会被 `show_note_window` 直接拿去 set_size。
-                    let (w, h) = normalize_note_size(note.width, note.height);
-                    note.width = w;
-                    note.height = h;
-                }
-                file
-            }
-            Err(error) => {
-                let backup = path.with_extension(format!(
-                    "json.corrupt.{}.bak",
-                    Utc::now().timestamp_millis()
-                ));
-                let _ = fs::rename(path, backup);
-                crate::utils::logger::log(
-                    "sticky_note",
-                    &format!("invalid notes file moved aside: {error}"),
-                );
-                NoteFile {
-                    version: 1,
-                    notes: Vec::new(),
-                }
-            }
-        },
-        Err(_) => NoteFile {
-            version: 1,
-            notes: Vec::new(),
-        },
+/// 读取便签文件，返回数据与「读取失败、禁止写回」的原因。
+///
+/// - 文件不存在：首次使用，空列表且可正常写入；
+/// - 内容损坏：把原文件旁置备份后从空列表开始，允许写入；
+/// - 读取失败（占用 / 权限 / IO 错误）：原文件可能完好，返回原因并进入只读。
+fn load_file(path: &PathBuf) -> (NoteFile, Option<crate::utils::storage::LoadIssue>) {
+    let raw = match crate::utils::storage::read_file(path, "便利贴文件") {
+        crate::utils::storage::ReadFile::Missing => return (empty_file(), None),
+        crate::utils::storage::ReadFile::Failed { message } => {
+            return (
+                empty_file(),
+                Some(crate::utils::storage::LoadIssue::readonly(message)),
+            )
+        }
+        crate::utils::storage::ReadFile::Corrupt => {
+            return corrupt_fallback(path, "便利贴文件不是合法 UTF-8")
+        }
+        crate::utils::storage::ReadFile::Read(raw) => raw,
+    };
+    let mut file = match serde_json::from_str::<NoteFile>(&raw) {
+        Ok(file) => file,
+        Err(error) => return corrupt_fallback(path, &format!("invalid notes file: {error}")),
+    };
+    // 旧数据字段缺失时补齐默认值（serde default 字段已兜底，这里统一修正脏值）
+    file.version = file.version.max(1);
+    for note in &mut file.notes {
+        note.color_id = normalize_color_id(&note.color_id);
+        // 尺寸脏值（手改文件 / 换显示器后超界）在读取时就被夹回合法区间，
+        // 否则会被 `show_note_window` 直接拿去 set_size。
+        let (w, h) = normalize_note_size(note.width, note.height);
+        note.width = w;
+        note.height = h;
+    }
+    (file, None)
+}
+
+/// 内容损坏时先把原文件旁置备份，再从空列表开始。
+/// 备份失败时原文件仍占着原路径，必须改为只读并返回原因。
+fn corrupt_fallback(
+    path: &PathBuf,
+    detail: &str,
+) -> (NoteFile, Option<crate::utils::storage::LoadIssue>) {
+    match crate::utils::storage::backup_corrupt_file(path, "便利贴文件") {
+        Ok(backup) => {
+            crate::utils::logger::log(
+                "sticky_note",
+                &format!("{detail} (backup: {})", backup.display()),
+            );
+            let backup_name = backup
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| backup.display().to_string());
+            (
+                empty_file(),
+                Some(crate::utils::storage::LoadIssue::info(format!(
+                    "便利贴文件内容损坏，已备份为 {backup_name}，本次从空列表开始；可从备份文件恢复"
+                ))),
+            )
+        }
+        Err(message) => (
+            empty_file(),
+            Some(crate::utils::storage::LoadIssue::readonly(message)),
+        ),
+    }
+}
+
+fn empty_file() -> NoteFile {
+    NoteFile {
+        version: 1,
+        notes: Vec::new(),
     }
 }
 
@@ -513,7 +570,12 @@ pub fn destroy_note_window(app: &tauri::AppHandle, id: &str) {
 // 正文中以令牌 `[[img:相对路径]]` 引用（相对路径相对 images 根目录，
 // 形如 <noteId>/img_*.png）。渲染时前端用 convertFileSrc 把令牌转成 asset: URL
 // 显示，故存放目录必须在 tauri.conf.json 的 assetProtocol scope 内；此处与 scope
-// 的 $APPDATA 宏一致地使用 app.path().app_data_dir()（= dirs::data_dir()/{bundle_identifier}）。
+// 的 $APPLOCALDATA 宏一致地使用 app.path().app_local_data_dir()（=
+// %LOCALAPPDATA%/{bundle_identifier}）。
+//
+// 图片不进 Roaming：单张上限 32MB，长期使用可达数百 MB，跟着漫游配置同步
+// 只会拖慢登录、撑爆配额。旧版本把图片放在 app_data_dir()（Roaming），
+// 首次取目录时一次性搬过来。
 
 /// 单张便利贴图片体积上限（字节），避免异常剪贴板数据把磁盘撑爆
 pub const IMAGE_MAX_BYTES: usize = 32 * 1024 * 1024;
@@ -524,21 +586,61 @@ pub const IMAGES_REL_ROOT: &str = "sticky-images";
 /// 允许作为便签图片来源的扩展名（小写）。非 PNG 一律转码成 PNG 再落盘，
 /// 因此目录里最终只有 `img_*.png` 一种文件，剪贴板复制 / 令牌解析都只认 PNG。
 ///
-/// ⚠️ 这份清单受限于 `image` 依赖开启的特性（Cargo.toml：png/gif/jpeg/bmp）：
-/// 加进清单的格式必须能被解码，否则「转码成 PNG」会失败、用户看到的是一句
-/// 后端报错。要支持 WebP 得先给 image 加 `webp` 特性。
+/// ⚠️ 前端 `IMG_REL_PATTERN` / `IMAGE_FILE_PATTERN` 必须与这份清单保持一致，
+/// 加格式时三处一起改。`is_generated_image_file` 直接复用本常量，无需另改。
+/// `image` 依赖现已开启 webp/tiff/ico 解码（见 Cargo.toml），但便签白名单暂未放开这些格式。
 pub const IMAGE_SOURCE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp"];
 /// 用户可见的来源格式提示（与 [IMAGE_SOURCE_EXTS] 保持同一份清单）
 pub const IMAGE_SOURCE_HINT: &str = "只支持 PNG / JPG / GIF / BMP 图片";
 /// 单调序号：同毫秒连续粘贴多张图时用于区分文件名
 static IMG_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// app 数据目录 → 便利贴图片根目录的绝对路径
+/// app 本地数据目录 → 便利贴图片根目录的绝对路径
 pub fn images_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
-    app.path()
-        .app_data_dir()
-        .map(|dir| dir.join(IMAGES_REL_ROOT))
-        .map_err(|e| format!("获取应用数据目录失败: {e}"))
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    if let Some(dir) = DIR.get() {
+        return Ok(dir.clone());
+    }
+    let dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|e| format!("获取应用本地数据目录失败: {e}"))?
+        .join(IMAGES_REL_ROOT);
+    Ok(DIR.get_or_init(|| migrate_legacy_images(app, dir)).clone())
+}
+
+/// 把旧版本放在 Roaming（`app_data_dir()`）的图片一次性搬到 Local，返回实际使用的位置。
+///
+/// 令牌里存的是相对路径，整目录搬走即可，无需改写便签正文。
+/// 迁移完全失败且旧目录还在时退回旧位置：已有图片仍然显示得出来，下次启动再试。
+fn migrate_legacy_images(app: &tauri::AppHandle, target: PathBuf) -> PathBuf {
+    let Ok(legacy_root) = app.path().app_data_dir() else {
+        return target;
+    };
+    let legacy = legacy_root.join(IMAGES_REL_ROOT);
+    if legacy == target || !legacy.exists() {
+        return target;
+    }
+    match crate::utils::paths::migrate_dir(&legacy, &target) {
+        Ok(true) => crate::utils::logger::log(
+            "sticky_note",
+            &format!("便签图片已迁移到 {}", target.display()),
+        ),
+        Ok(false) => crate::utils::logger::log(
+            "sticky_note",
+            "便签图片只迁移了一部分，剩余图片仍留在 Roaming",
+        ),
+        Err(error) => {
+            crate::utils::logger::log("sticky_note", &format!("便签图片迁移失败：{error}"))
+        }
+    }
+    // 迁移失败时本次不会在目标留下任何半成品（staging 语义）。目标里若已有
+    // 上次迁移的数据就继续用它；否则退回旧位置，已有图片不会“消失”。
+    if legacy.exists() && !crate::utils::paths::has_entries(&target) {
+        legacy
+    } else {
+        target
+    }
 }
 
 /// 把任意受支持格式的图片字节统一成 PNG 字节。
@@ -734,9 +836,75 @@ mod tests {
                     notes: Vec::new(),
                 }),
                 next_id: AtomicU64::new(1),
+                load_error: None,
             },
             path,
         )
+    }
+
+    /// 文件存在但读不出来（占用 / 权限 / IO）时，绝不能当成空列表继续写入：
+    /// 任何保存都必须被拒绝，磁盘上的原文件保持原样。
+    #[test]
+    fn unreadable_file_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitaire-sticky-unreadable-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        // 用目录占位模拟「文件在、但读取失败」。
+        let path = dir.join("notes.json");
+        fs::create_dir_all(&path).unwrap();
+
+        // 走真实构造器，确保 load_error 确实从 load_file 传进 store。
+        let store = NoteStore::from_path(path.clone());
+        assert!(store.data.lock().unwrap().notes.is_empty());
+        let reason = store
+            .load_error
+            .as_ref()
+            .expect("读取失败必须报告原因，而不是当成空列表");
+        assert!(
+            reason.is_readonly(),
+            "读取失败必须进入只读，而不是当成空列表"
+        );
+        assert!(
+            reason.message.contains("读取失败"),
+            "错误信息应说明读取失败: {}",
+            reason.message
+        );
+
+        let error = store.create("yellow", 0, 0).unwrap_err();
+        assert!(
+            error.contains("不会保存"),
+            "保存应被拒绝并说明原因: {error}"
+        );
+        assert!(path.is_dir(), "原文件位置不能被改写或删除");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 内容损坏但备份成功：这是**信息提示**（`readonly == false`），store 仍可写。
+    /// 前端据此只显示普通提示条而不是「读取失败」，后端这一侧同样要有回归保护。
+    #[test]
+    fn corrupt_file_is_backed_up_and_remains_writable() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitaire-sticky-corrupt-{}",
+            Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("notes.json");
+        fs::write(&path, "{ not json").unwrap();
+
+        let store = NoteStore::from_path(path.clone());
+        let (message, readonly) = store.load_issue().expect("损坏后必须提示用户");
+        assert!(!readonly, "备份成功后应保持可写");
+        assert!(message.contains("备份"), "提示应说明已备份: {message}");
+        assert!(!path.exists(), "原文件应已旁置备份");
+
+        // 仍可正常写入：新建一张便签并落盘，重启后能读回。
+        store.create("yellow", 0, 0).unwrap();
+        let reopened = NoteStore::from_path(path);
+        assert!(reopened.load_issue().is_none(), "写回后不应再有启动提示");
+        assert_eq!(reopened.list().unwrap().len(), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! General time tools: independently managed countdowns and stopwatches.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -103,6 +103,9 @@ pub struct TimerState {
     data: Mutex<StateData>,
     file_path: Option<PathBuf>,
     wake: Mutex<mpsc::Sender<()>>,
+    /// 启动时加载文件发现的问题。`readonly` 为 true 时原文件可能完好但读不出来，
+    /// 必须拒绝写回，避免用默认计时器覆盖用户数据。
+    load_error: Option<crate::utils::storage::LoadIssue>,
 }
 
 impl Default for TimerState {
@@ -115,6 +118,7 @@ impl Default for TimerState {
             }),
             file_path: None,
             wake: Mutex::new(wake),
+            load_error: None,
         }
     }
 }
@@ -184,46 +188,111 @@ fn payload(data: &TimerData) -> TimerPayload {
     }
 }
 
+/// 解析计时器文件，兼容旧的单计时器格式。
+fn parse_persisted(raw: &str) -> Option<PersistedTimers> {
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    // 新格式以 `timers` 数组为标志，空数组也是合法状态（随后会补一张默认倒计时）。
+    // 不能只看 serde 能否解析成功：PersistedTimers 的字段都有默认值，旧的单计时器
+    // 对象也会被解析成「零个计时器」，那样旧格式就永远读不出来。
+    if matches!(value.get("timers"), Some(timers) if timers.is_array()) {
+        return serde_json::from_value::<PersistedTimers>(value).ok();
+    }
+    serde_json::from_value::<LegacyTimer>(value)
+        .ok()
+        .map(|legacy| PersistedTimers {
+            version: default_version(),
+            next_id: 2,
+            timers: vec![TimerData {
+                deadline_unix_ms: legacy.deadline_unix_ms,
+                running: legacy.running,
+                completed: legacy.completed,
+                remaining_secs: legacy.remaining_secs,
+                ..countdown(
+                    "timer-1".to_string(),
+                    "倒计时".to_string(),
+                    legacy.duration_secs,
+                )
+            }],
+        })
+}
+
+/// 读取计时器文件，返回解析结果与「读取失败、禁止写回」的原因。
+///
+/// - 文件不存在：首次使用，用默认计时器且可正常写入；
+/// - 内容损坏：把原文件旁置备份后从默认值开始，允许写入；
+/// - 读取失败（占用 / 权限 / IO）：原文件可能完好，返回原因并进入只读。
+fn load_persisted(
+    path: &Path,
+) -> (
+    Option<PersistedTimers>,
+    Option<crate::utils::storage::LoadIssue>,
+) {
+    let raw = match crate::utils::storage::read_file(path, "计时器文件") {
+        crate::utils::storage::ReadFile::Missing => return (None, None),
+        crate::utils::storage::ReadFile::Failed { message } => {
+            return (
+                None,
+                Some(crate::utils::storage::LoadIssue::readonly(message)),
+            )
+        }
+        crate::utils::storage::ReadFile::Corrupt => {
+            return corrupt_fallback(path, "计时器文件不是合法 UTF-8")
+        }
+        crate::utils::storage::ReadFile::Read(raw) => raw,
+    };
+    match parse_persisted(&raw) {
+        Some(saved) => (Some(saved), None),
+        None => corrupt_fallback(path, "invalid timer file"),
+    }
+}
+
+/// 内容损坏时先把原文件旁置备份，再从默认计时器开始。
+/// 备份失败时原文件仍占着原路径，必须改为只读并返回原因。
+fn corrupt_fallback(
+    path: &Path,
+    detail: &str,
+) -> (
+    Option<PersistedTimers>,
+    Option<crate::utils::storage::LoadIssue>,
+) {
+    match crate::utils::storage::backup_corrupt_file(path, "计时器文件") {
+        Ok(backup) => {
+            crate::utils::logger::log("timer", &format!("{detail} (backup: {})", backup.display()));
+            let backup_name = backup
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| backup.display().to_string());
+            (
+                None,
+                Some(crate::utils::storage::LoadIssue::info(format!(
+                    "计时器文件内容损坏，已备份为 {backup_name}，本次从默认计时器开始；可从备份文件恢复"
+                ))),
+            )
+        }
+        Err(message) => (
+            None,
+            Some(crate::utils::storage::LoadIssue::readonly(message)),
+        ),
+    }
+}
+
 impl TimerState {
     pub fn new() -> Self {
         let dir = dirs::data_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("levitaire");
         let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("timer.json");
+        Self::from_path(dir.join("timer.json"))
+    }
+
+    /// 从指定路径加载；测试也走这里，确保 `new()` 的加载/只读传递逻辑被覆盖。
+    fn from_path(path: PathBuf) -> Self {
+        let (loaded, load_error) = load_persisted(&path);
         let state = Self {
-            file_path: Some(path.clone()),
+            file_path: Some(path),
+            load_error,
             ..Self::default()
         };
-        let raw = std::fs::read_to_string(&path).ok();
-        let loaded = raw
-            .as_deref()
-            .and_then(|value| {
-                serde_json::from_str::<PersistedTimers>(value)
-                    .ok()
-                    .filter(|saved| !saved.timers.is_empty())
-            })
-            .or_else(|| {
-                raw.as_deref().and_then(|value| {
-                    serde_json::from_str::<LegacyTimer>(value)
-                        .ok()
-                        .map(|legacy| PersistedTimers {
-                            version: default_version(),
-                            next_id: 2,
-                            timers: vec![TimerData {
-                                deadline_unix_ms: legacy.deadline_unix_ms,
-                                running: legacy.running,
-                                completed: legacy.completed,
-                                remaining_secs: legacy.remaining_secs,
-                                ..countdown(
-                                    "timer-1".to_string(),
-                                    "倒计时".to_string(),
-                                    legacy.duration_secs,
-                                )
-                            }],
-                        })
-                })
-            });
         if let Some(mut saved) = loaded {
             let legacy_cumulative_laps = saved.version < default_version();
             saved.timers.truncate(MAX_TIMERS);
@@ -263,6 +332,16 @@ impl TimerState {
     }
 
     fn persist(&self, data: &StateData) {
+        // 读取失败时磁盘上的原文件可能完好，写回会用默认计时器覆盖用户数据。
+        // 用户主动操作会通过 `ensure_writable` 拿到明确报错；后台线程的静默保存直接跳过。
+        // （损坏已备份的提示不影响写入。）
+        if self
+            .load_error
+            .as_ref()
+            .is_some_and(|issue| issue.is_readonly())
+        {
+            return;
+        }
         let Some(path) = &self.file_path else {
             return;
         };
@@ -279,6 +358,19 @@ impl TimerState {
         }
     }
 
+    /// 读取失败时拒绝任何写操作，并把原因交给命令层展示给用户。
+    fn ensure_writable(&self) -> Result<(), String> {
+        match &self.load_error {
+            Some(issue) if issue.is_readonly() => Err(issue.message.clone()),
+            _ => Ok(()),
+        }
+    }
+
+    /// 启动时加载文件发现的问题（供前端提示）；`None` 表示正常。
+    pub fn load_notice(&self) -> Option<String> {
+        self.load_error.as_ref().map(|issue| issue.message.clone())
+    }
+
     pub fn payload(&self) -> TimersPayload {
         let data = self.data.lock().expect("timer state poisoned");
         TimersPayload {
@@ -287,6 +379,7 @@ impl TimerState {
     }
 
     pub fn create(&self, input: CreateTimerInput) -> Result<TimersPayload, String> {
+        self.ensure_writable()?;
         let mut data = self
             .data
             .lock()
@@ -322,6 +415,7 @@ impl TimerState {
     }
 
     pub fn delete(&self, id: &str) -> Result<TimersPayload, String> {
+        self.ensure_writable()?;
         let mut data = self
             .data
             .lock()
@@ -508,6 +602,7 @@ impl TimerState {
     where
         F: FnOnce(&mut TimerData) -> Result<(), String>,
     {
+        self.ensure_writable()?;
         let mut data = self
             .data
             .lock()
@@ -658,6 +753,80 @@ pub fn start_scheduler(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 文件存在但读不出来（占用 / 权限 / IO）时，绝不能当成空数据继续写入：
+    /// 任何保存都必须被拒绝，磁盘上的原文件保持原样。
+    #[test]
+    fn unreadable_file_is_not_overwritten() {
+        let dir = std::env::temp_dir().join(format!(
+            "levitaire-timer-unreadable-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|value| value.as_nanos())
+                .unwrap_or_default()
+        ));
+        // 用目录占位模拟「文件在、但读取失败」。
+        let path = dir.join("timer.json");
+        std::fs::create_dir_all(&path).unwrap();
+
+        // 走真实构造器，确保 load_error 确实从 load_persisted 传进 state。
+        let state = TimerState::from_path(path.clone());
+        let reason = state
+            .load_error
+            .as_ref()
+            .expect("读取失败必须报告原因，而不是当成空数据");
+        assert!(
+            reason.is_readonly(),
+            "读取失败必须进入只读，而不是当成空数据"
+        );
+        assert!(
+            reason.message.contains("读取失败"),
+            "错误信息应说明读取失败: {}",
+            reason.message
+        );
+
+        let error = state
+            .create(CreateTimerInput {
+                kind: TimerKind::Stopwatch,
+                label: "测试".to_string(),
+                duration_secs: 0,
+            })
+            .unwrap_err();
+        assert!(
+            error.contains("不会保存"),
+            "保存应被拒绝并说明原因: {error}"
+        );
+
+        // 后台静默写盘（pause_all/tick）也必须被 persist 的守卫拦住，
+        // 不能让临时文件落到磁盘上。
+        state.pause_all();
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .collect();
+        assert_eq!(entries.len(), 1, "只应剩下占位目录，不能写出任何文件");
+        assert!(path.is_dir(), "原文件位置不能被改写或删除");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 空 timers 数组是合法的新格式，不能当成损坏文件改名；
+    /// 旧的单计时器对象仍要能识别。
+    #[test]
+    fn persisted_parser_distinguishes_empty_new_file_from_legacy_and_garbage() {
+        let empty = r#"{"version":3,"nextId":2,"timers":[]}"#;
+        let parsed = parse_persisted(empty).expect("合法的新格式空列表不应算损坏");
+        assert!(parsed.timers.is_empty());
+
+        let legacy = r#"{"durationSecs":60,"remainingSecs":30,"running":false,"completed":false,"deadlineUnixMs":null}"#;
+        let parsed = parse_persisted(legacy).expect("旧单计时器格式仍要能读");
+        assert_eq!(parsed.timers.len(), 1);
+        assert_eq!(parsed.timers[0].duration_secs, 60);
+
+        assert!(parse_persisted("{ not json").is_none());
+        assert!(parse_persisted(r#"{"foo":1}"#).is_none());
+    }
+
     #[test]
     fn default_has_one_idle_countdown() {
         let state = TimerState::default();

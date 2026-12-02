@@ -3,7 +3,7 @@
 //! # 布局
 //!
 //! ```text
-//! %APPDATA%\levitaire\quarantine\<jobId>\
+//! %LOCALAPPDATA%\levitaire\quarantine\<jobId>\
 //!   ├─ manifest.json      # [{ id, originalPath, size, movedAt, source, isUserData }]
 //!   └─ <序号>             # 按序号存放的文件/目录
 //! ```
@@ -27,9 +27,6 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND};
 
-// 只在非 test 构建里用到（test 下 quarantine_dir 走临时根）
-#[cfg_attr(test, allow(unused_imports))]
-use super::audit;
 use super::delete::{purge_contents, DeleteCtx};
 use super::safety;
 use super::safety::{stat, volume_root};
@@ -41,7 +38,11 @@ pub const DEFAULT_RETENTION_DAYS: u32 = 7;
 /// 可选的保留期档位（设置页用）。
 pub const RETENTION_CHOICES: &[u32] = &[0, 7, 14, 30];
 
-/// 隔离根目录：`%APPDATA%\levitaire\quarantine`。
+/// 隔离根目录：`%LOCALAPPDATA%\levitaire\quarantine`。
+///
+/// 隔离区可能存下数 GB 的被清理文件，**不能放 Roaming**：域账户的漫游配置文件 /
+/// FSLogix 会把整个 Roaming 同步到服务器，撑爆配额、拖慢登录。旧版本放在
+/// `%APPDATA%\levitaire\quarantine`，首次访问时一次性搬过来（见 [`migrate_legacy`]）。
 ///
 /// 用例下（`#[cfg(test)]`）它指向一个**每线程独立**的临时目录：隔离区会真的搬运目录，
 /// 用例绝不能往用户的隔离区里写东西；而且每个用例独占一个根，`purge_all` /
@@ -67,8 +68,29 @@ pub fn quarantine_dir() -> PathBuf {
     }
     #[cfg(not(test))]
     {
-        audit::app_data_dir().join("quarantine")
+        migrate_legacy()
     }
+}
+
+/// 触发一次旧位置（Roaming）→ Local 的迁移。
+///
+/// 启动时调用：保留期为 0 时 `purge_expired` 会提前返回、不会经过
+/// [`quarantine_dir`]，否则迁移会拖到第一次打开隔离区页签（同步命令、UI 线程）
+/// 才做，几 GB 的跨卷复制会卡住界面。
+pub fn ensure_migrated() {
+    #[cfg(not(test))]
+    migrate_legacy();
+}
+
+/// 隔离区根目录：首次访问时把旧位置（Roaming）搬过来。
+///
+/// 迁移完全失败且旧目录还在时退回旧位置，界面上已隔离的文件不会凭空消失。
+#[cfg(not(test))]
+fn migrate_legacy() -> PathBuf {
+    static MIGRATED: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    MIGRATED
+        .get_or_init(|| crate::utils::paths::migrate_to_local("quarantine").active)
+        .clone()
 }
 
 #[cfg(test)]
@@ -580,6 +602,10 @@ fn drop_unregistered_job_dirs() {
 }
 
 /// 到期自动清理。`retention_days == 0` 表示不自动清理（由用户显式彻底删除）。
+///
+/// ★ **用户数据条目永不自动删除**（§10.1）：文档、桌面、下载这些 KnownFolder 里的内容
+/// 在任何保留期下都只能由用户显式「彻底删除」。少了下面这个 `is_user_data` 判断，
+/// 它们会在保留期到期后、应用启动或每次清理结束时被静默永久删除。
 pub fn purge_expired(retention_days: u32) -> u64 {
     if retention_days == 0 {
         return 0;
@@ -591,6 +617,10 @@ pub fn purge_expired(retention_days: u32) -> u64 {
     };
     let mut removed = 0u64;
     for entry in entries {
+        // 用户数据条目只能由用户显式彻底删除，不看保留期
+        if entry.is_user_data {
+            continue;
+        }
         let expired = chrono::DateTime::parse_from_rfc3339(&entry.moved_at)
             .map(|t| t.with_timezone(&chrono::Local) < cutoff)
             .unwrap_or(false);

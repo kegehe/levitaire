@@ -15,7 +15,6 @@
     "long-capture-controls",
     "long-capture-frame",
     "quick-input-overlay",
-    "pomodoro-overlay",
     "time-overlay",
     "todo-overlay",
     "update-prompt",
@@ -56,8 +55,6 @@
     "core:event:allow-listen",
     "core:event:allow-emit",
     "core:event:allow-emit-to",
-    "updater:default",
-    "updater:allow-download-and-install",
     "notification:default"
   ]
 }

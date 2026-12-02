@@ -75,9 +75,9 @@ mod pomodoro;
 mod quick_input;
 mod recording;
 mod screenshot;
-mod shelf;
 mod scroll_capture;
 mod scroll_navigation;
+mod shelf;
 mod sound;
 mod sticky_note;
 mod timer;
@@ -111,7 +111,6 @@ fn main() {
     init_ort_dylib();
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_notification::init())
         // 单实例限制：第二个实例启动时直接退出，并激活已有实例
         .plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
@@ -129,6 +128,8 @@ fn main() {
         .setup(|app| {
             // 清理上次运行遗留的贴图临时文件
             crate::screenshot::pin::cleanup_stale_temp_files();
+            // 清理上次运行遗留的录屏临时文件（崩溃或直接退出时不会删除）
+            crate::recording::init_temp_session();
 
             // 初始化配置管理器
             let config_manager = config::ConfigManager::new();
@@ -316,7 +317,17 @@ fn main() {
 
             // 便利贴数据独立于 config.json，窗口按需创建/销毁，数据长期保留。
             app.manage(sticky_note::NoteStore::new());
+            // 暂存架只注册空壳，旧版本 Roaming → Local 的副本迁移（最多 2GB，
+            // 跨卷是纯 IO）与清单读取放到后台线程：窗口、托盘、鼠标钩子都不等它。
+            // 迁移完成前读取暂存架会等待同一个结果（见 ShelfStore::warm_up），
+            // 拖放目标则直接拒绝拖入，避免在 OLE 主线程上同步等待。
             app.manage(shelf::ShelfStore::load_default());
+            {
+                let handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    handle.state::<shelf::ShelfStore>().warm_up();
+                });
+            }
 
             // 初始化系统监控状态（采集线程随监控窗口开关启停，此处仅注册 state）
             app.manage(monitor::MonitorState::default());
@@ -373,13 +384,88 @@ fn main() {
             app.manage(disk_cleanup::CleanState::new(cleanup_rules));
             // 审计日志到期清理（90 天 / 最近 100 次），别让它长期累积成隐私面
             disk_cleanup::audit::prune();
-            // 隔离区到期清理。保留期从配置读；读不到就用默认 7 天 ——
-            // **不因为一次读取失败就改变隔离区的保留语义**。
-            let quarantine_days = app
-                .try_state::<config::ConfigManager>()
-                .and_then(|manager| manager.get_system_cleaner_quarantine_days().ok())
-                .unwrap_or(disk_cleanup::quarantine::DEFAULT_RETENTION_DAYS);
-            disk_cleanup::quarantine::purge_expired(quarantine_days);
+            // 隔离区到期清理。保留期从配置读。
+            //
+            // ★ 配置**没有可靠加载**时不做自动清理（0 = 不清理）：读取失败或内容
+            //   损坏都会让内存里变成默认配置，7 天可能覆盖用户设置的 0（永不自动删）
+            //   或 30 天；拿它做永久删除，等于用一次加载事故改变保留语义。
+            //   跳过只是推迟，下次配置能正常读出时再清理。
+            let quarantine_days = match app.try_state::<config::ConfigManager>() {
+                Some(manager) if manager.is_reliable() => {
+                    manager.get_system_cleaner_quarantine_days().unwrap_or(0)
+                }
+                _ => 0,
+            };
+
+            // 旧版本的隔离区、便签图片、OCR 模型、安装包缓存都在 Roaming，
+            // 首次升级时可能有数 GB，且跨卷复制是纯 IO。这里统一丢到后台线程，
+            // 不阻塞 setup 与窗口创建；各模块内部用 OnceLock 保证只迁移一次，
+            // 首次真正用到该目录的调用方会等待同一个迁移结果。
+            let migrate_handle = app.handle().clone();
+            std::thread::spawn(move || {
+                disk_cleanup::quarantine::ensure_migrated();
+                // 保留期为 0 时 purge_expired 会提前返回，不能指望它触发迁移，
+                // 所以迁移与清理都显式排在这里。
+                //
+                // ★ 到期清理会改写清单、删除内容，必须与「扫描 / 发现 / 恢复 /
+                //   彻底删除 / 清空 / 清理任务」共用 I9 闸门：清单是读-改-写，并发
+                //   会互相覆盖，甚至把用户正在恢复的那份副本删掉。
+                //
+                //   先立即试一次：多数启动时闸门是空的，也能**尽早**释放隔离区空间
+                //   （下面的 OCR/图片迁移还要往 Local 写东西，盘快满时顺序有意义）。
+                //   抢不到不能直接丢弃 —— 占用发现、手动隔离、恢复等任务结束时并
+                //   不会补跑到期清理 —— 先把其它迁移做完，再排队等闸门空出来。
+                let state = migrate_handle.state::<disk_cleanup::CleanState>();
+                // 维护标记的 RAII：`purge_expired` 万一 panic，手工清除会被跳过 ——
+                // 界面会永远停在「维护中」、所有操作被禁用。Drop 保证异常路径也能
+                // 清标记并推一次状态（与 I9 闸门用 RAII 的理由相同）。
+                struct MaintenanceFlag<'a> {
+                    state: &'a disk_cleanup::CleanState,
+                    app: &'a tauri::AppHandle,
+                }
+                impl Drop for MaintenanceFlag<'_> {
+                    fn drop(&mut self) {
+                        self.state.set_maintenance(false);
+                        disk_cleanup::publish(self.app);
+                    }
+                }
+                let try_purge = |state: &disk_cleanup::CleanState| {
+                    // 0 = 不自动清理（用户设置，或配置未可靠加载时的保守取值）。
+                    // 不抢闸、不推维护状态，避免为一次空操作打断用户。
+                    if quarantine_days == 0 {
+                        return true;
+                    }
+                    let Some(gate) = disk_cleanup::BusyGuard::acquire(state) else {
+                        return false;
+                    };
+                    // 维护不改变 phase，但界面必须知道「现在不能发起新操作」，
+                    // 否则用户点扫描会收到「已有任务在进行中」而界面显示空闲。
+                    // 先挂上 RAII 守卫再推状态：连 publish 本身出问题也能恢复标记。
+                    state.set_maintenance(true);
+                    let maintenance = MaintenanceFlag {
+                        state,
+                        app: &migrate_handle,
+                    };
+                    disk_cleanup::publish(&migrate_handle);
+                    disk_cleanup::quarantine::purge_expired(quarantine_days);
+                    // 先放闸再清维护标记：恢复操作前闸门必须已经可用。
+                    drop(gate);
+                    drop(maintenance);
+                    true
+                };
+                let mut purged = try_purge(&state);
+
+                let _ = sticky_note::images_dir(&migrate_handle);
+                updater::ensure_cache_migrated();
+                ocr::paddle_ocr::ensure_model_dir_migrated();
+
+                while !purged {
+                    purged = try_purge(&state);
+                    if !purged {
+                        std::thread::sleep(std::time::Duration::from_secs(10));
+                    }
+                }
+            });
 
             // 看门狗：低频后台比对快照，把"正在失控"的目录自动浮出来（§11）。
             // 它**一个字节都不删**，只发通知；默认关闭，用户在设置里打开。
@@ -718,6 +804,7 @@ fn main() {
             updater::install_update,
             commands::get_ai_config,
             commands::update_ai_config,
+            commands::get_config_storage_notice,
             commands::get_theme_preferences,
             commands::set_theme_preferences,
             commands::set_orb_icon,
@@ -819,6 +906,7 @@ fn main() {
             commands::get_timer_lunar_enabled,
             commands::set_timer_lunar_enabled,
             commands::get_timers,
+            commands::get_timer_storage_notice,
             commands::create_timer,
             commands::delete_timer,
             commands::set_timer_duration,
@@ -830,9 +918,11 @@ fn main() {
             commands::add_timer_seconds,
             commands::get_todos,
             commands::get_deleted_todos,
+            commands::get_todo_storage_notice,
             commands::purge_deleted_todos,
             commands::export_todos,
             commands::import_todos,
+            commands::apply_todo_import,
             commands::reorder_todos,
             commands::move_todo,
             commands::get_todo_lists,
@@ -858,6 +948,7 @@ fn main() {
             commands::get_sticky_notes_enabled,
             commands::set_sticky_notes_enabled,
             commands::get_sticky_notes,
+            commands::get_sticky_storage_notice,
             commands::get_sticky_note,
             commands::create_sticky_note,
             commands::update_sticky_note_content,
@@ -944,6 +1035,7 @@ fn main() {
             commands::set_quick_input_sound_volume,
             commands::preview_quick_input_sound,
             commands::get_quick_input_history,
+            commands::get_quick_input_history_notice,
             commands::clear_quick_input_history,
             commands::remove_quick_input_history_item,
             commands::set_quick_input_history_favorite,
@@ -983,6 +1075,8 @@ fn main() {
                 crate::hooks::mouse::stop_color_pick();
                 crate::hooks::mouse::stop_window_pin();
                 crate::window_pin::cleanup();
+                // 录屏成片在保存后仍会留在 %TEMP% 供预览播放，退出时一并清掉
+                crate::recording::cleanup_temp_files();
             }
             _ => {}
         });

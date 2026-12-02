@@ -7,6 +7,21 @@ fn idle_state() -> CleanState {
     CleanState::new(Ok(Vec::new()))
 }
 
+// ── 启动期维护状态 ──────────────────────────────────────────────────────
+
+/// 维护标记不参与 I9 判定（闸门仍由 `busy` 的 CAS 负责），但快照必须如实
+/// 反映它，否则界面会在维护期间显示空闲，用户点按钮后被后端拒绝。
+#[test]
+fn snapshot_reports_maintenance_without_touching_the_reentry_gate() {
+    let state = idle_state();
+    assert!(!state.snapshot().maintenance);
+    state.set_maintenance(true);
+    assert!(state.snapshot().maintenance);
+    assert!(!state.is_busy(), "维护标记不能冒充 I9 闸门");
+    state.set_maintenance(false);
+    assert!(!state.snapshot().maintenance);
+}
+
 // ── I9：长任务单飞 ──────────────────────────────────────────────────────
 
 #[test]

@@ -8,6 +8,7 @@ import {
 } from "../../styles/themePreferences";
 import { persistWindowPositionOnMove } from "../../utils/windowPosition";
 import Icon from "../../components/Icon";
+import ConfirmDialog from "../../components/ConfirmDialog";
 import {
   CLEAN_TIER_META,
   CLEAN_TIER_ORDER,
@@ -19,6 +20,9 @@ import {
   type CleanTier,
 } from "../../constants/diskCleanupConfig";
 import "./SystemCleanerTool.css";
+
+/** 隔离区清单首屏与每次「加载更多」的条数。 */
+const QUARANTINE_ROWS_STEP = 20;
 
 /** 与 Rust 侧 `disk_cleanup::rules::CleanRule` 的 serde 形状对应。 */
 interface CleanRule {
@@ -186,6 +190,8 @@ interface CleanStatus {
   discoveries: DiscoveryEntry[];
   error: string | null;
   rulesError: string | null;
+  /** 启动期维护（如隔离区到期清理）进行中：不改变 phase，但同样不能发起新操作 */
+  maintenance?: boolean;
 }
 
 interface RulesView {
@@ -323,6 +329,15 @@ function SystemCleanerTool() {
   /** 待确认的「不可恢复」操作：确认后才带 confirmedUnrecoverable 再发一次 */
   const [pendingConfirm, setPendingConfirm] = useState<string | null>(null);
   const [pendingQuarantine, setPendingQuarantine] = useState<QuarantineCandidate | null>(null);
+  /**
+   * 待确认的彻底删除：`all` = 清空整个隔离区，`entry` = 某一条。
+   *
+   * 隔离区里可能躺着数 GB 内容，其中还可能有用户数据目录；purge 一旦发出就不可恢复，
+   * 必须先让用户看到条数与用户数据条数再动手。
+   */
+  const [pendingPurge, setPendingPurge] = useState<
+    { kind: "all" } | { kind: "entry"; entry: QuarantineEntry } | null
+  >(null);
   const [discovery, setDiscovery] = useState<DiscoveryStatus | null>(null);
   const [watch, setWatch] = useState<WatchStatus | null>(null);
   // 审计日志（§12.2）：按需展开与拉取，不在挂载时就读一堆用户路径。
@@ -334,6 +349,9 @@ function SystemCleanerTool() {
   const [auditFilter, setAuditFilter] = useState("");
   const [discoverVolume, setDiscoverVolume] = useState<string>("");
   const [discoverDepth, setDiscoverDepth] = useState<number>(4);
+  // 隔离区清单一次最多列 QUARANTINE_ROWS_STEP 条，其余靠「加载更多 / 显示全部」
+  // 展开 —— 只截断不给入口的话，第 21 条起在界面上既看不到也点不到。
+  const [quarantineVisibleCount, setQuarantineVisibleCount] = useState(QUARANTINE_ROWS_STEP);
 
   useLayoutEffect(() => {
     applyThemePreferences(getStoredThemePreferences());
@@ -533,8 +551,15 @@ function SystemCleanerTool() {
 
   const phase: CleanPhase = status?.phase ?? "idle";
   const discoveryPhase: CleanPhase = discovery?.phase ?? "idle";
+  // maintenance 是启动期维护（隔离区到期清理）：它不写 phase，界面上却同样
+  // 不能发起新操作，否则后端会以「已有任务在进行中」拒绝，而这里看起来是空闲。
+  const maintenance = status?.maintenance === true;
   const busy =
-    actionBusy || phase === "scanning" || phase === "cleaning" || discoveryPhase === "scanning";
+    actionBusy ||
+    maintenance ||
+    phase === "scanning" ||
+    phase === "cleaning" ||
+    discoveryPhase === "scanning";
 
   /** 增长榜：只列真的在长的，按增量降序 */
   const growthBoard = useMemo(
@@ -569,6 +594,9 @@ function SystemCleanerTool() {
 
   const doQuarantine = useCallback(
     async (entry: QuarantineCandidate, confirmUserData: boolean) => {
+      // 与 runClean / purge / restore 一致：新动作开始前清掉上一次的红字，
+      // 否则「这次成功了但底部还挂着上次的失败」会被读成本次失败。
+      setActionError(null);
       setActionBusy(true);
       try {
         await invoke("disk_cleanup_quarantine_discovery", {
@@ -580,7 +608,7 @@ function SystemCleanerTool() {
       } catch (error) {
         // 后端把「落在用户数据目录里」当成错误返回。它是**最终裁决**：前端对
         // `isUserData` 的判断可能已经过时（签发之后目标被换成别处）。这里把它
-        // 转成确认条，而不是当失败弹红字 —— 用户要的是"确认一下"，不是"出错了"。
+        // 转成确认弹窗，而不是当失败弹红字 —— 用户要的是"确认一下"，不是"出错了"。
         const message = String(error);
         if (!confirmUserData && message.includes("落在用户数据目录之内")) {
           setPendingQuarantine(entry);
@@ -607,7 +635,7 @@ function SystemCleanerTool() {
         setPendingConfirm(null);
         void refreshQuarantine();
       } catch (error) {
-        // 后端把「需要确认」当成错误返回；这里把它转成确认条，而不是当失败弹红字。
+        // 后端把「需要确认」当成错误返回；这里把它转成确认弹窗，而不是当失败弹红字。
         // 注意确认动作本身仍由后端裁决 —— 前端只是把话转述给用户。
         const message = String(error);
         if (!confirmedUnrecoverable && message.includes("需要你确认")) {
@@ -778,12 +806,13 @@ function SystemCleanerTool() {
   }, []);
 
   /**
-   * 勾选一变，就把「不可恢复」确认条作废。
+   * 勾选一变，就把「不可恢复」确认作废。
    *
-   * 确认条上那句话是后端**针对当时那份清单**说的，而「确认执行」发出去的是**此刻**的
-   * `selected`（见 `runClean`）。不作废的话就能绕过"清理前必须看到会删哪些东西"：
-   * 确认条挂在那儿时再勾上一个从没扫描过的项，点「确认执行」照样把它删掉 ——
-   * 界面上从没展示过它会删掉什么，主按钮那边的拦截等于白设。
+   * 确认弹窗是模态的，正常操作下够不到背后的勾选框；但这一步仍然要留 ——
+   * 弹窗上那句话是后端**针对当时那份清单**说的，而「确认执行」发出去的是**此刻**的
+   * `selected`（见 `runClean`）。不作废的话，一旦哪天弹窗退回非模态（或勾选被别处改动），
+   * 就能绕过"清理前必须看到会删哪些东西"：确认挂在那儿时勾上一个从没扫描过的项，
+   * 点「确认执行」照样把它删掉 —— 界面上从没展示过它会删掉什么。
    */
   const toggle = useCallback((id: string) => {
     setPendingConfirm(null);
@@ -793,7 +822,7 @@ function SystemCleanerTool() {
   /**
    * 「全选 / 全不选」。
    *
-   * ★ 与 `toggle` 同一个理由：**必须作废确认条**。确认条上那句话是后端针对"当时那份
+   * ★ 与 `toggle` 同一个理由：**必须作废确认**。确认弹窗上那句话是后端针对"当时那份
    *   清单"说的，而「确认执行」发出去的是此刻的 `selected`。全选比单项更危险 ——
    *   它一次性把从没扫描过的项也带上，不作废就等于借那条确认把没预览过的项删掉。
    *
@@ -927,7 +956,7 @@ function SystemCleanerTool() {
       : `还有 ${unscannedSelected.length} 项未扫描：重扫一次即可清理`;
   })();
   /**
-   * 确认条上的说明：有任务在跑时不能确认（后端重入闸门会直接拒），**先把话说在前面**，
+   * 确认弹窗上的说明：有任务在跑时不能确认（后端重入闸门会直接拒），**先把话说在前面**，
    * 而不是让用户点完收到一句红字。
    */
   const confirmBusyNote = busy ? "当前有任务在进行中：等它结束再确认。" : null;
@@ -1433,7 +1462,14 @@ function SystemCleanerTool() {
 
               </div>
               )}
+            </>
+          )}
 
+          {/* ── 隔离区与审计日志：刻意放在规则表加载失败的分支之外 ——
+              规则表坏掉时用户更需要知道"上一次到底删了什么"，也还需要能恢复
+              隔离区里的内容；把它们关在"功能不可用"提示框后面是本末倒置。 ── */}
+          {!loading && (
+            <>
               {/* ── 隔离区折叠区 ───────────────────────────────────────── */}
               <button
                 type="button"
@@ -1453,9 +1489,15 @@ function SystemCleanerTool() {
               <div className="cleaner-fold-content">
               <section className="cleaner-section">
                 <p className="cleaner-muted cleaner-advice-intro">
-                  搬进隔离区的内容还在磁盘上，可以随时恢复；保留期到期后才真正释放，因此
+                  搬进隔离区的内容还在磁盘上，可以随时恢复；普通条目在保留期到期后才真正释放
+                  （用户数据条目只能由你手动彻底删除），因此
                   <strong>不计入「可立即释放」</strong>。
                 </p>
+                {rulesError && (
+                  <p className="cleaner-muted cleaner-warn">
+                    规则表不可用期间，彻底删除与添加目录暂时收起；查看与恢复不受影响。
+                  </p>
+                )}
                 {/* 账目的两条细分（§10.2）只在隔离区分区里有意义，不占主视图 */}
                 {ledger.pendingQuarantineBytes > 0 && (
                   <div className="cleaner-muted cleaner-ledger-line">
@@ -1483,66 +1525,69 @@ function SystemCleanerTool() {
                       ))}
                     </select>
                   </label>
-                  <button
-                    type="button"
-                    className="cleaner-btn"
-                    disabled={busy}
-                    onClick={() => void pickDirectory()}
-                  >
-                    添加目录…
-                  </button>
-                  {quarantine.length > 0 && (
+                  {!rulesError && (
+                    <button
+                      type="button"
+                      className="cleaner-btn"
+                      disabled={busy}
+                      onClick={() => void pickDirectory()}
+                    >
+                      添加目录…
+                    </button>
+                  )}
+                  {!rulesError && quarantine.length > 0 && (
                     <button
                       type="button"
                       className="cleaner-btn cleaner-btn-danger"
                       disabled={busy}
-                      onClick={() => void purgeAll()}
+                      onClick={() => setPendingPurge({ kind: "all" })}
                     >
                       清空隔离区
                     </button>
                   )}
                 </div>
 
-                {discoveries.map((entry) => (
-                  <div key={entry.id} className="cleaner-quarantine-row">
-                    <div className="cleaner-quarantine-path">
-                      {entry.displayPath}
-                      {entry.isUserData && <span className="cleaner-tag-warn">用户数据</span>}
+                {!rulesError &&
+                  discoveries.map((entry) => (
+                    <div key={entry.id} className="cleaner-quarantine-row">
+                      <div className="cleaner-quarantine-path">
+                        {entry.displayPath}
+                        {entry.isUserData && <span className="cleaner-tag-warn">用户数据</span>}
+                      </div>
+                      <div className="cleaner-muted">
+                        {formatBytes(entry.bytes)} · {entry.files} 个文件 · 不在规则库中，只有你能判断
+                      </div>
+                      <div className="cleaner-quarantine-actions">
+                        <button
+                          type="button"
+                          className="cleaner-btn"
+                          disabled={busy}
+                          onClick={() => {
+                            // ★ 这里原来传的是 `entry.isUserData` 当确认位 —— 等于
+                            //   "是用户数据就自动算已确认"，把后端那道二次确认整个绕过去。
+                            //   与另外两处入口保持一致：先挂起，由用户点确认。
+                            const candidate: QuarantineCandidate = {
+                              id: entry.id,
+                              displayPath: entry.displayPath,
+                              isUserData: entry.isUserData,
+                            };
+                            if (candidate.isUserData) setPendingQuarantine(candidate);
+                            else void doQuarantine(candidate, false);
+                          }}
+                        >
+                          放入隔离区
+                        </button>
+                        <button
+                          type="button"
+                          className="cleaner-btn"
+                          disabled={busy}
+                          onClick={() => void forgetDiscovery(entry.id)}
+                        >
+                          取消选择
+                        </button>
+                      </div>
                     </div>
-                    <div className="cleaner-muted">
-                      {formatBytes(entry.bytes)} · {entry.files} 个文件 · 不在规则库中，只有你能判断
-                    </div>
-                    <div className="cleaner-quarantine-actions">
-                      <button
-                        type="button"
-                        className="cleaner-btn"
-                        disabled={busy}
-                        onClick={() => {
-                          // ★ 这里原来传的是 `entry.isUserData` 当确认位 —— 等于
-                          //   "是用户数据就自动算已确认"，把后端那道二次确认整个绕过去。
-                          //   与另外两处入口保持一致：先挂起，由用户点确认。
-                          const candidate: QuarantineCandidate = {
-                            id: entry.id,
-                            displayPath: entry.displayPath,
-                            isUserData: entry.isUserData,
-                          };
-                          if (candidate.isUserData) setPendingQuarantine(candidate);
-                          else void doQuarantine(candidate, false);
-                        }}
-                      >
-                        放入隔离区
-                      </button>
-                      <button
-                        type="button"
-                        className="cleaner-btn"
-                        disabled={busy}
-                        onClick={() => void forgetDiscovery(entry.id)}
-                      >
-                        取消选择
-                      </button>
-                    </div>
-                  </div>
-                ))}
+                  ))}
 
                 {/* ★ 读不到清单时说"读不到"，不能说"是空的" ——
                     后者会让用户以为隔离区里什么都没有，而磁盘上可能躺着几个 GB
@@ -1551,51 +1596,99 @@ function SystemCleanerTool() {
                   <div className="cleaner-muted cleaner-danger">
                     隔离区清单读取失败，下面显示的内容可能已经过时：{quarantineError}
                   </div>
-                ) : quarantine.length === 0 && discoveries.length === 0 ? (
+                ) : quarantine.length === 0 && (rulesError || discoveries.length === 0) ? (
                   <div className="cleaner-muted">
-                    隔离区是空的。用「添加目录…」可以把规则库没覆盖到的目录先搬进来再决定 ——
-                    这类目录只能隔离，不会被永久删除。
+                    {rulesError
+                      ? "隔离区是空的。规则表修好后可以再回来处理。"
+                      : "隔离区是空的。用「添加目录…」可以把规则库没覆盖到的目录先搬进来再决定 ——" +
+                        "这类目录只能隔离，不会被永久删除。"}
                   </div>
                 ) : (
-                  quarantine.slice(0, 20).map((entry) => (
-                    <div key={entry.id} className="cleaner-quarantine-row">
-                      <div className="cleaner-quarantine-path">
-                        {entry.originalPath}
-                        {entry.isUserData && <span className="cleaner-tag-warn">用户数据</span>}
-                        {entry.partial && <span className="cleaner-tag-warn">原位置未清空</span>}
-                      </div>
-                      <div className="cleaner-muted">
-                        {formatBytes(entry.size)} · {entry.movedAt}
-                      </div>
-                      {/* ★ 跨卷搬运时"副本完整、但原位置还留着东西"（只读/占用的文件
-                          按纪律跳过）。不提示的话，用户点「恢复」只会撞一句
-                          "原位置已被占用"，完全看不出是上一次搬运留下的。 */}
-                      {entry.partial && (
-                        <div className="cleaner-muted cleaner-warn">
-                          {"搬进隔离区时原位置没能清干净（那里还有只读或被占用的文件）。" +
-                            '恢复之前请先手动处理它们，否则恢复会被"原位置已被占用"挡住。'}
+                  <>
+                    {quarantine.slice(0, quarantineVisibleCount).map((entry) => (
+                      <div key={entry.id} className="cleaner-quarantine-row">
+                        <div className="cleaner-quarantine-path">
+                          {entry.originalPath}
+                          {entry.isUserData && <span className="cleaner-tag-warn">用户数据</span>}
+                          {entry.partial && <span className="cleaner-tag-warn">原位置未清空</span>}
                         </div>
-                      )}
-                      <div className="cleaner-quarantine-actions">
+                        <div className="cleaner-muted">
+                          {formatBytes(entry.size)} · {entry.movedAt}
+                        </div>
+                        {/* ★ 跨卷搬运时"副本完整、但原位置还留着东西"（只读/占用的文件
+                            按纪律跳过）。不提示的话，用户点「恢复」只会撞一句
+                            "原位置已被占用"，完全看不出是上一次搬运留下的。 */}
+                        {entry.partial && (
+                          <div className="cleaner-muted cleaner-warn">
+                            {"搬进隔离区时原位置没能清干净（那里还有只读或被占用的文件）。" +
+                              '恢复之前请先手动处理它们，否则恢复会被"原位置已被占用"挡住。'}
+                          </div>
+                        )}
+                        <div className="cleaner-quarantine-actions">
+                          <button
+                            type="button"
+                            className="cleaner-btn"
+                            disabled={busy}
+                            onClick={() => void restoreEntry(entry.id)}
+                          >
+                            恢复
+                          </button>
+                          {!rulesError && (
+                            <button
+                              type="button"
+                              className="cleaner-btn cleaner-btn-danger"
+                              disabled={busy}
+                              onClick={() => setPendingPurge({ kind: "entry", entry })}
+                            >
+                              彻底删除
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                    {quarantine.length > quarantineVisibleCount && (
+                      <div className="cleaner-quarantine-more">
+                        <span className="cleaner-muted">
+                          只显示前 {quarantineVisibleCount} 条，还有{" "}
+                          {quarantine.length - quarantineVisibleCount} 条未显示
+                        </span>
                         <button
                           type="button"
                           className="cleaner-btn"
-                          disabled={busy}
-                          onClick={() => void restoreEntry(entry.id)}
+                          onClick={() =>
+                            setQuarantineVisibleCount((count) => count + QUARANTINE_ROWS_STEP)
+                          }
                         >
-                          恢复
+                          {`再显示 ${Math.min(
+                            QUARANTINE_ROWS_STEP,
+                            quarantine.length - quarantineVisibleCount,
+                          )} 条`}
                         </button>
                         <button
                           type="button"
-                          className="cleaner-btn cleaner-btn-danger"
-                          disabled={busy}
-                          onClick={() => void purgeEntry(entry.id)}
+                          className="cleaner-btn"
+                          onClick={() => setQuarantineVisibleCount(quarantine.length)}
                         >
-                          彻底删除
+                          显示全部
                         </button>
                       </div>
-                    </div>
-                  ))
+                    )}
+                    {/* 只有「展开量超过首屏」且清单本身确实超过首屏时才给收起入口：
+                        恢复条目后清单会变短，此时再显示「收起」等于让用户把已经看全的
+                        列表折叠回去、还得再点一次展开。 */}
+                    {quarantineVisibleCount > QUARANTINE_ROWS_STEP &&
+                      quarantine.length > QUARANTINE_ROWS_STEP && (
+                        <div className="cleaner-quarantine-more">
+                          <button
+                            type="button"
+                            className="cleaner-btn"
+                            onClick={() => setQuarantineVisibleCount(QUARANTINE_ROWS_STEP)}
+                          >
+                            收起
+                          </button>
+                        </div>
+                      )}
+                  </>
                 )}
               </section>
 
@@ -1647,71 +1740,96 @@ function SystemCleanerTool() {
               )}
             </>
           )}
-
-          {pendingQuarantine && (
-            <div className="cleaner-confirm">
-              <div className="cleaner-confirm-title">这是用户数据目录</div>
-              <p>{pendingQuarantine.displayPath}</p>
-              <p className="cleaner-muted">
-                它落在你的用户数据目录之内。本工具不会永久删除它，但搬进隔离区同样会改变它的位置 ——
-                请确认这确实是你想清理的东西。
-              </p>
-              {confirmBusyNote && <p className="cleaner-muted">{confirmBusyNote}</p>}
-              <div className="cleaner-confirm-actions">
-                <button
-                  type="button"
-                  className="cleaner-btn"
-                  onClick={() => setPendingQuarantine(null)}
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="cleaner-btn cleaner-btn-primary"
-                  disabled={busy}
-                  onClick={() => void doQuarantine(pendingQuarantine, true)}
-                >
-                  确认放入隔离区
-                </button>
-              </div>
-            </div>
-          )}
-
-          {pendingConfirm && (
-            <div className="cleaner-confirm cleaner-confirm-danger">
-              <div className="cleaner-confirm-title">内容不可恢复</div>
-              <p>{pendingConfirm}</p>
-              <p className="cleaner-muted">
-                这些内容不会被放进隔离区，删掉之后无法通过本工具找回。
-              </p>
-              {confirmBusyNote && <p className="cleaner-muted">{confirmBusyNote}</p>}
-              <div className="cleaner-confirm-actions">
-                <button
-                  type="button"
-                  className="cleaner-btn"
-                  onClick={() => setPendingConfirm(null)}
-                >
-                  取消
-                </button>
-                <button
-                  type="button"
-                  className="cleaner-btn cleaner-btn-primary"
-                  disabled={busy}
-                  onClick={() => void runClean(true)}
-                >
-                  确认执行
-                </button>
-              </div>
-            </div>
-          )}
-
           {(actionError || status?.error) && (
             <div className="cleaner-alert">{actionError ?? status?.error}</div>
           )}
         </div>
 
+        <ConfirmDialog
+          open={pendingPurge !== null}
+          danger
+          title={pendingPurge?.kind === "entry" ? "彻底删除这条内容？" : "清空隔离区？"}
+          description={
+            pendingPurge?.kind === "entry" ? (
+              <>
+                将永久删除 1 个条目（其中{" "}
+                <b>{pendingPurge.entry.isUserData ? 1 : 0} 个属于用户数据</b>
+                ），无法通过本工具找回。
+                <br />
+                {pendingPurge.entry.originalPath}
+              </>
+            ) : (
+              <>
+                隔离区里的 {quarantine.length} 个条目会被永久删除，其中{" "}
+                <b>{quarantine.filter((entry) => entry.isUserData).length} 个属于用户数据</b>
+                。删掉之后无法通过本工具找回。
+              </>
+            )
+          }
+          confirmLabel={pendingPurge?.kind === "entry" ? "永久删除" : "清空"}
+          confirmDisabledReason={confirmBusyNote ?? undefined}
+          onConfirm={() => {
+            const target = pendingPurge;
+            setPendingPurge(null);
+            if (target?.kind === "entry") void purgeEntry(target.entry.id);
+            else if (target) void purgeAll();
+          }}
+          onCancel={() => setPendingPurge(null)}
+        />
+
+        {/* 两类确认都走统一弹窗：面板内容通常超出可视高度，内联在滚动区末尾的
+            确认条很容易落在视野外 —— 用户点完按钮看不到任何变化。 */}
+        <ConfirmDialog
+          open={pendingQuarantine !== null}
+          title="这是用户数据目录"
+          description={
+            <>
+              <b>{pendingQuarantine?.displayPath}</b>
+              <br />
+              它落在你的用户数据目录之内。本工具不会永久删除它，但搬进隔离区同样会改变它的位置 ——
+              请确认这确实是你想清理的东西。
+            </>
+          }
+          confirmLabel="确认放入隔离区"
+          confirmDisabledReason={confirmBusyNote ?? undefined}
+          onConfirm={() => {
+            const entry = pendingQuarantine;
+            if (!entry) return;
+            // 先收起弹窗：后端若换了别的错误回来，红字才不会被遮罩挡住。
+            setPendingQuarantine(null);
+            void doQuarantine(entry, true);
+          }}
+          onCancel={() => setPendingQuarantine(null)}
+        />
+
+        <ConfirmDialog
+          open={pendingConfirm !== null}
+          danger
+          title="内容不可恢复"
+          description={
+            <>
+              {pendingConfirm}
+              <br />
+              这些内容不会被放进隔离区，删掉之后无法通过本工具找回。
+            </>
+          }
+          confirmLabel="确认执行"
+          confirmDisabledReason={confirmBusyNote ?? undefined}
+          onConfirm={() => {
+            // 发出去的是**此刻**的 `selected`，弹窗上那句话针对的是当时那份清单；
+            // 收起弹窗后剩下的勾选拦截由 `canClean` 与后端裁决兜住。
+            setPendingConfirm(null);
+            void runClean(true);
+          }}
+          onCancel={() => setPendingConfirm(null)}
+        />
+
         <footer className="cleaner-footer">
-          {busy ? (
+          {maintenance ? (
+            /* 启动维护没有可取消的任务，不能显示「取消」——那会让用户以为
+               点了能中断清理，其实后端只是持有闸门在删除到期条目。 */
+            <span className="cleaner-muted">正在整理隔离区，请稍候…</span>
+          ) : busy ? (
             <>
               <span className="cleaner-muted">
                 {phase === "scanning" ? "正在扫描" : "正在清理"}

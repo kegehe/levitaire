@@ -130,6 +130,12 @@ pub fn get_ai_config(
     config_manager.get_ai_config()
 }
 
+/// 配置文件读取失败的原因。设置窗据此提示「本次运行不会保存」。
+#[tauri::command]
+pub fn get_config_storage_notice(config_manager: State<'_, ConfigManager>) -> Option<String> {
+    config_manager.load_notice()
+}
+
 /// 更新 AI 配置
 #[tauri::command]
 pub fn update_ai_config(

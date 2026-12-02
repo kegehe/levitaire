@@ -84,6 +84,11 @@
   font-size: 12px;
   opacity: 0.75;
   color: var(--color-fg);
+  /* 窗口只按一行（36px）预留高度：超长文案截断并靠 title 显示全文，
+     不能让 overflow: hidden 把尾部半行裁掉。 */
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* ---------- 磁贴网格（方案 S · 预览优先） ---------- */

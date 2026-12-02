@@ -106,6 +106,102 @@ describe("FileShelf 拖拽排序", () => {
     expect(mockInvoke).not.toHaveBeenCalledWith("shelf_reorder", expect.anything());
   });
 
+  it("多选拖出时跳过失效条目", async () => {
+    const withDead = [
+      ...items,
+      { ...items[0], id: "dead", name: "dead.txt", path: "D:\\dead.txt", missing: true },
+    ];
+    mockInvoke.mockImplementation((command) =>
+      command === "shelf_list"
+        ? Promise.resolve({ items: withDead, collapsed: false, notice: null })
+        : Promise.resolve(undefined),
+    );
+    const { container } = render(<FileShelf />);
+    await screen.findByText("dead.txt");
+    stubLayout(container);
+    const cards = Array.from(container.querySelectorAll(".file-card"));
+
+    fireEvent.click(cards[0]);
+    fireEvent.click(cards[3], { ctrlKey: true });
+    expect(container.querySelectorAll(".file-card.is-selected")).toHaveLength(2);
+
+    fireEvent.pointerDown(cards[0], { button: 0, pointerId: 6, clientX: 10, clientY: 50 });
+    fireEvent.pointerMove(window, { pointerId: 6, clientX: 700, clientY: 60 });
+
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("shelf_begin_drag", { ids: ["a"] }),
+    );
+  });
+
+  it("只拖失效条目时不调用后端拖出", async () => {
+    const dead = [{ ...items[0], id: "dead", name: "dead.txt", missing: true }];
+    mockInvoke.mockImplementation((command) =>
+      command === "shelf_list"
+        ? Promise.resolve({ items: dead, collapsed: false, notice: null })
+        : Promise.resolve(undefined),
+    );
+    const { container } = render(<FileShelf />);
+    await screen.findByText("dead.txt");
+    stubLayout(container);
+    const card = container.querySelector(".file-card") as HTMLElement;
+
+    fireEvent.click(card);
+    fireEvent.pointerDown(card, { button: 0, pointerId: 7, clientX: 10, clientY: 50 });
+    fireEvent.pointerMove(window, { pointerId: 7, clientX: 700, clientY: 60 });
+
+    expect(mockInvoke).not.toHaveBeenCalledWith("shelf_begin_drag", expect.anything());
+    await waitFor(() => expect(screen.getByText("「dead.txt」找不到了")).toBeTruthy());
+  });
+
+  it("拖出失败后刷新清单，让失效标记及时更新", async () => {
+    const { container } = render(<FileShelf />);
+    await screen.findByText("a.txt");
+    stubLayout(container);
+    const cards = Array.from(container.querySelectorAll(".file-card"));
+    const listCalls = () =>
+      mockInvoke.mock.calls.filter(([command]) => command === "shelf_list").length;
+
+    // 模拟文件在窗口打开期间被删：清单里还是 missing: false，后端拖出时才发现。
+    mockInvoke.mockImplementation((command) => {
+      if (command === "shelf_list") {
+        return Promise.resolve({
+          items: [{ ...items[0], missing: true }, items[1], items[2]],
+          collapsed: false,
+          notice: null,
+        });
+      }
+      if (command === "shelf_begin_drag") return Promise.reject("「a.txt」找不到了");
+      return Promise.resolve(undefined);
+    });
+    const before = listCalls();
+
+    fireEvent.pointerDown(cards[0], { button: 0, pointerId: 8, clientX: 10, clientY: 50 });
+    fireEvent.pointerMove(window, { pointerId: 8, clientX: 700, clientY: 60 });
+
+    await waitFor(() => expect(listCalls()).toBe(before + 1));
+    expect(screen.getByText("「a.txt」找不到了")).toBeTruthy();
+    expect(container.querySelectorAll(".file-card.is-dead")).toHaveLength(1);
+  });
+
+  it("拖出成功后也刷新清单，让失效标记及时更新", async () => {
+    const { container } = render(<FileShelf />);
+    await screen.findByText("a.txt");
+    stubLayout(container);
+    const cards = Array.from(container.querySelectorAll(".file-card"));
+    const listCalls = () =>
+      mockInvoke.mock.calls.filter(([command]) => command === "shelf_list").length;
+    const before = listCalls();
+
+    fireEvent.pointerDown(cards[0], { button: 0, pointerId: 9, clientX: 10, clientY: 50 });
+    fireEvent.pointerMove(window, { pointerId: 9, clientX: 700, clientY: 60 });
+
+    await waitFor(() =>
+      expect(mockInvoke).toHaveBeenCalledWith("shelf_begin_drag", { ids: ["a"] }),
+    );
+    // 后端会跳过拖出时才发现已失效的条目，拖完必须重新读清单才能把它们标成失效。
+    await waitFor(() => expect(listCalls()).toBe(before + 1));
+  });
+
   it("排序中按 Esc 恢复原顺序且不写回", async () => {
     const { container } = render(<FileShelf />);
     await screen.findByText("a.txt");
@@ -255,5 +351,63 @@ describe("FileShelf 清空确认", () => {
     fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "清空" }));
     expect(screen.queryByRole("alertdialog")).toBeNull();
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("shelf_clear"));
+  });
+});
+
+describe("FileShelf 底部提示", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearMockListeners();
+    mockInvoke.mockImplementation((command) => {
+      if (command === "shelf_list") {
+        return Promise.resolve({ items, collapsed: false, notice: null });
+      }
+      if (command === "shelf_paste") {
+        return Promise.reject("剪贴板里没有文件或图片");
+      }
+      return Promise.resolve(undefined);
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  /** Ctrl+V 走一条拒绝路径，等异步的 showMessage 落到 DOM 上。 */
+  const pasteRejected = () =>
+    act(async () => {
+      fireEvent.keyDown(window, { key: "v", ctrlKey: true });
+    });
+
+  it("拒绝原因在窗口底部停两秒后自动消失", async () => {
+    render(<FileShelf />);
+    await screen.findByText("a.txt");
+
+    vi.useFakeTimers();
+    await pasteRejected();
+    expect(screen.getByText("剪贴板里没有文件或图片")).toBeTruthy();
+
+    act(() => vi.advanceTimersByTime(1999));
+    expect(screen.getByText("剪贴板里没有文件或图片")).toBeTruthy();
+
+    act(() => vi.advanceTimersByTime(1));
+    expect(screen.queryByText("剪贴板里没有文件或图片")).toBeNull();
+  });
+
+  it("同一句提示连续出现时重新计时，而不是沿用上一次的剩余时间", async () => {
+    render(<FileShelf />);
+    await screen.findByText("a.txt");
+
+    vi.useFakeTimers();
+    await pasteRejected();
+    act(() => vi.advanceTimersByTime(1500));
+
+    await pasteRejected();
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.getByText("剪贴板里没有文件或图片")).toBeTruthy();
+
+    act(() => vi.advanceTimersByTime(1000));
+    expect(screen.queryByText("剪贴板里没有文件或图片")).toBeNull();
   });
 });

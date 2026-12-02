@@ -315,6 +315,16 @@
   overflow-wrap: anywhere;
 }
 
+/* 非致命提示（如清单损坏已备份、本次从空列表开始）：store 仍可写，用中性色，
+   不能与上面的失败提示同色 —— 同色会让用户以为还得修什么。 */
+.snm-notice-note {
+  margin: 6px 14px 0;
+  color: var(--color-fg-subtle, #8793a8);
+  font-size: 11px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
 /* 空状态的「新建第一张」（读取失败态的「重试」复用同一套外观）：自撑宽的胶囊按钮，
    不占满整行 —— 一行文字下面压一条整宽主按钮，在这么小的面板里过重，视觉重心也全歪
    到按钮上。淡蓝底 + 一圈 brand 细边（只靠底色会读成 `.snm-count` 那种「徽标」而不是按钮）。 */

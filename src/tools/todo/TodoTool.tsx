@@ -29,6 +29,13 @@ interface TodoItem {
   deletedAt?: string;
 }
 interface TodoList { id: string; name: string; createdAt: string; updatedAt: string; }
+/** 导入前预览：覆盖是整份替换，必须先让用户看清会丢失多少条。 */
+interface TodoImportPreview {
+  path: string;
+  importedItems: number;
+  currentItems: number;
+  currentDeleted: number;
+}
 interface TodoFocusPayload { todoId?: string; itemId?: string; }
 /**
  * 面板底部提示的语气。
@@ -134,6 +141,9 @@ function TodoTool() {
   // 「清空回收站」是**永久删除**（不经过回收站、没有撤销），必须二次确认 ——
   // 单条删除有 5s 撤销、删除清单也有二次确认，这里是唯一的例外。
   const [confirmPurge, setConfirmPurge] = useState(false);
+  // 选中导入文件后的待确认预览。导入会整份替换现有待办（含回收站），
+  // 与「清空回收站」一样属于不可撤销操作，必须二次确认后才写入。
+  const [importPreview, setImportPreview] = useState<TodoImportPreview | null>(null);
   const [title, setTitle] = useState("");
   const [filter, setFilter] = useState<"all" | "today" | "completed" | "trash">("all");
   // 离开回收站就退出「确认清空」态：否则切走再切回来会直接停在「确认清空（不可恢复）」
@@ -174,6 +184,9 @@ function TodoTool() {
   const [activeFocusTodoId, setActiveFocusTodoId] = useState<string | null>(null);
   const [focusedTodoId, setFocusedTodoId] = useState<string | null>(null);
   const [ioNotice, setIoNotice] = useState<TodoNotice | null>(null);
+  // 数据文件读取失败/损坏的提示。必须常驻：它说明「本场会话不会保存」，
+  // 跟着操作提示一起自动消失会让用户以为只是某一次操作失败。
+  const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [dragId, setDragId] = useState<string | null>(null);
   const [dragOverId, setDragOverId] = useState<string | null>(null);
   const [dragOverBefore, setDragOverBefore] = useState(false);
@@ -194,9 +207,16 @@ function TodoTool() {
   const autoCollapseBlockedRef = useRef(false);
   const itemsRef = useRef<TodoItem[]>([]);
   itemsRef.current = items;
-  // 打开着「更多任务选项 / 搜索」或正在编辑任务时，指针可能正停在原生弹层（日期选择器、
-  // 下拉菜单）上 —— 那不算「用户离开了」，此时自动收起会把弹窗连同输入框一起拆掉。
-  autoCollapseBlockedRef.current = showAddOptions || showSearch || editingId !== null;
+  // 打开着「更多任务选项 / 搜索」、正在编辑任务，或有待确认的导入操作时，指针可能正停在
+  // 原生弹层（日期选择器、下拉菜单、文件对话框）上 —— 那不算「用户离开了」，此时自动收起
+  // 会把弹窗连同输入框（或导入确认）一起拆掉。
+  autoCollapseBlockedRef.current = showAddOptions || showSearch || editingId !== null || importPreview !== null;
+  // 导入确认只渲染在「更多操作」面板里：面板一关（用户点其它按钮或切换面板），
+  // 未确认的预览必须一起丢弃。否则自动收起会被永久禁用，下次打开面板还会
+  // 出现上一次选中的过期确认。
+  useEffect(() => {
+    if (!showMore) setImportPreview(null);
+  }, [showMore]);
   // 拖拽期间标记：用于抑制 refresh 覆盖本地实时重排、判断是否产生净位移
   const dragIdRef = useRef<string | null>(null);
   const dragStartIndexRef = useRef(-1);
@@ -426,6 +446,22 @@ function TodoTool() {
     return () => clearTimeout(timer);
   }, [ioNotice]);
 
+  // 数据文件读不出来/内容损坏时后端会拒绝或恢复保存：窗口打开就先说明原因，
+  // 别让用户以为清单空了、录一堆任务后才逐条失败。这条提示常驻，不参与自动收起。
+  useEffect(() => {
+    let cancelled = false;
+    void invoke<string | null>("get_todo_storage_notice")
+      .then((notice) => {
+        if (!cancelled && typeof notice === "string" && notice) {
+          setStorageNotice(notice);
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const addTodo = async () => {
     const value = title.trim();
     // 同 saveEditing：空标题给可见反馈，不要静默 return
@@ -476,8 +512,28 @@ function TodoTool() {
   };
 
   const importTodos = async () => {
-    try { if (await invoke<boolean>("import_todos")) { showIoNotice("导入成功", "success"); } }
+    try {
+      // 后端只选文件并返回预览，不写数据；确认后由 confirmImport 真正覆盖。
+      const preview = await invoke<TodoImportPreview | null>("import_todos");
+      if (preview) {
+        setImportPreview(preview);
+        // 选文件期间指针离开窗口会触发自动折叠；确认信息必须可见，
+        // 所以拿到预览后重新展开面板并打开「更多操作」。
+        setShowMore(true);
+        expandPanel();
+      }
+    }
     catch (error) { console.error("import todos failed", error); showIoNotice("导入失败", "error"); }
+  };
+
+  const confirmImport = async () => {
+    if (!importPreview) return;
+    try {
+      await invoke("apply_todo_import", { path: importPreview.path });
+      setImportPreview(null);
+      showIoNotice("导入成功", "success");
+    }
+    catch (error) { console.error("apply todo import failed", error); showIoNotice("导入失败", "error"); }
   };
 
   // 拖拽排序依赖 items 的 sort_order 顺序（beforeId 取同组下一项），
@@ -838,6 +894,15 @@ function TodoTool() {
         {showMore && <div className="todo-more-panel" role="menu">
           <div className="todo-more-section"><span>排序</span><div className="todo-segmented"><button className={sortMode === "priority" ? "is-active" : ""} onClick={() => { setSortMode("priority"); setShowMore(false); }}>优先级</button><button className={sortMode === "manual" ? "is-active" : ""} onClick={() => { setSortMode("manual"); setShowMore(false); }}>手动</button></div></div>
           <div className="todo-more-actions"><button onClick={() => void importTodos()}><Icon name="Download" size={13} />导入任务</button><button onClick={() => void exportTodos()}><Icon name="Save" size={13} />导出任务</button><button className={filter === "trash" ? "is-active" : ""} onClick={() => { setFilter(filter === "trash" ? "all" : "trash"); setShowMore(false); }}><Icon name="Trash2" size={13} />回收站</button></div>
+          {importPreview && <div className="todo-import-confirm">
+            <span>{importPreview.currentItems + importPreview.currentDeleted > 0
+              ? `导入将整份替换现有 ${importPreview.currentItems + importPreview.currentDeleted} 条任务${importPreview.currentDeleted > 0 ? `（其中回收站 ${importPreview.currentDeleted} 条）` : ""}，文件含 ${importPreview.importedItems} 条任务；覆盖前会自动备份原数据。`
+              : `将导入 ${importPreview.importedItems} 条任务。`}</span>
+            <div className="todo-import-confirm-actions">
+              <button className="is-danger" onClick={() => void confirmImport()}>确认导入</button>
+              <button onClick={() => setImportPreview(null)}>取消</button>
+            </div>
+          </div>}
         </div>}
 
         <div className="todo-add-row">
@@ -900,6 +965,7 @@ function TodoTool() {
           </div>}
         </div>}
         {undoItem && <div className="todo-undo-toast" role="status"><span>任务已删除</span><button onClick={() => void undoDelete()}>撤销</button></div>}
+        {storageNotice && <div className="todo-io-toast is-error" role="alert"><Icon name="AlertCircle" size={13} /><span className="todo-io-toast-text">{storageNotice}</span></div>}
         {ioNotice && <div className={`todo-io-toast is-${ioNotice.tone}`} role="status"><Icon name={ioNotice.tone === "error" ? "AlertCircle" : "Check"} size={13} /><span className="todo-io-toast-text">{ioNotice.text}</span><button aria-label="关闭提示" onClick={() => setIoNotice(null)}><Icon name="X" size={12} /></button></div>}
       </div>
     </div>

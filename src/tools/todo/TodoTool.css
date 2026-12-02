@@ -23,11 +23,13 @@
 .todo-list-action:hover { color: var(--color-fg); background: var(--button-hover-bg); }
 .todo-meta-row select, .todo-meta-row input, .todo-search input { min-width: 0; flex: 1; height: 26px; box-sizing: border-box; padding: 0 7px; border: 1px solid var(--color-border); border-radius: 5px; color: var(--color-fg); background: var(--color-bg-sunken); font: inherit; font-size: 10px; }
 .todo-search { padding: 0 7px; border: 1px solid var(--color-border); border-radius: 5px; color: var(--color-fg-muted); background: var(--color-bg-sunken); }
+.todo-search:focus-within { border-color: var(--color-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 20%, transparent); }
 .todo-search input { height: 28px; padding: 0; border: 0; outline: 0; }
 .todo-filters { display: flex; gap: 4px; padding: 3px; border-radius: 7px; background: var(--color-bg-sunken); }
 .todo-filters button { flex: 1; height: 26px; border: 0; border-radius: 5px; color: var(--color-fg-muted); background: transparent; cursor: pointer; font: inherit; }
 .todo-filters button.is-active { color: var(--color-fg); background: var(--color-bg-elevated); box-shadow: 0 1px 3px rgb(0 0 0 / 12%); }
 .todo-tag-filter { display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 0 7px; border: 1px solid var(--color-border); border-radius: 5px; color: var(--color-fg-muted); background: var(--color-bg-sunken); }
+.todo-tag-filter:focus-within { border-color: var(--color-accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--color-accent) 20%, transparent); }
 .todo-tag-filter select { min-width: 0; flex: 1; height: 26px; padding: 0; border: 0; outline: 0; color: var(--color-fg); background: transparent; font: inherit; font-size: 11px; }
 .todo-sort-row { display: flex; align-items: center; gap: 5px; color: var(--color-fg-subtle); font-size: 10px; }
 .todo-sort-row button { padding: 3px 7px; border: 1px solid transparent; border-radius: 4px; color: var(--color-fg-muted); background: transparent; cursor: pointer; font: inherit; }
@@ -97,6 +99,11 @@
 .todo-segmented button { padding: 4px 7px; }
 .todo-more-actions { display: flex; gap: 4px; flex-wrap: wrap; }
 .todo-more-actions button { padding: 5px 7px; }
+.todo-import-confirm { display: grid; gap: 6px; padding: 7px; border: 1px solid var(--color-danger-fg); border-radius: 6px; color: var(--color-fg-muted); background: var(--color-danger-subtle); font-size: 10px; line-height: 1.5; }
+.todo-import-confirm-actions { display: flex; gap: 4px; }
+.todo-import-confirm-actions button { flex: 1; padding: 5px 7px; border: 1px solid var(--color-border); border-radius: 5px; color: var(--color-fg-muted); background: transparent; cursor: pointer; font: inherit; font-size: 10px; }
+.todo-import-confirm-actions button:hover { color: var(--color-fg); background: var(--button-hover-bg); }
+.todo-import-confirm-actions button.is-danger { border-color: var(--color-danger-fg); color: var(--color-danger-fg); font-weight: 600; }
 .todo-segmented button:hover, .todo-segmented button.is-active, .todo-more-actions button:hover, .todo-more-actions button.is-active { color: var(--color-fg); background: var(--button-hover-bg); }
 .todo-list-bar { display: flex; gap: 5px; }
 .todo-list-bar select { min-width: 0; flex: 1; height: 28px; box-sizing: border-box; padding: 0 7px; border: 1px solid var(--color-border); border-radius: 5px; color: var(--color-fg); background: var(--color-bg-sunken); font: inherit; font-size: 10px; }

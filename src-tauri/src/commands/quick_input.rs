@@ -286,6 +286,13 @@ pub fn get_quick_input_history() -> Result<Vec<crate::quick_input::ClipboardHist
     Ok(crate::quick_input::get_history())
 }
 
+/// 历史文件读取失败的原因。设置页据此提示「本次运行不会保存历史」，
+/// 避免用户以为新记录已经落盘、重启后才发现全没了。
+#[tauri::command]
+pub fn get_quick_input_history_notice() -> Option<String> {
+    crate::quick_input::history_storage_notice()
+}
+
 #[tauri::command]
 pub fn clear_quick_input_history() -> Result<(), String> {
     crate::quick_input::clear_history();

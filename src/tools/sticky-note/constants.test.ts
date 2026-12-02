@@ -57,7 +57,7 @@ describe("sticky-note constants", () => {
     for (const ext of ["png", "jpg", "jpeg", "gif", "bmp"]) {
       expect(isNoteImgRel(`note-1750000000000-1/img_1_2.${ext}`), ext).toBe(true);
     }
-    // webp 不在后端白名单（Cargo.toml 的 image 没开 webp 特性）
+    // webp 不在后端便签白名单（image 能解码，但白名单暂未放开）
     expect(isNoteImgRel("note-1750000000000-1/img_1_2.webp")).toBe(false);
     // 用户字面文本/异常路径不应被当作图片
     expect(isNoteImgRel("note-1/img_1.png")).toBe(false); // note id 缺第二段数字
