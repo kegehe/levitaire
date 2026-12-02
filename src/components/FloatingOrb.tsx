@@ -260,18 +260,27 @@ function FloatingOrb() {
         if (paletteOpenTimer.current) clearTimeout(paletteOpenTimer.current);
         paletteOpenTimer.current = setTimeout(() => {
           paletteOpenTimer.current = null;
-          if (isPaletteOpenRef.current) {
-            // 面板（曾经）开过 ⇒ 这一下是「开合切换」，交给面板自己裁决：它用**原生
-            // is_visible** 判断真值，比这里的 ref 可靠 —— 截图/长截图等流程会不经前端
-            // 直接把面板 hide 掉，那种情况下 ref 会残留成"已展开"。
-            // 另外球窗是 focusable(false)，点它不会改变前台窗口，面板的「失焦自动隐藏」
-            // 分支不会触发 —— 不主动收起就没有任何路径能关掉它。
-            emit("palette-toggle-requested").catch(console.error);
-          } else {
-            // ref 为 false 有两种情况：面板还没被创建过（必须 show），或面板已收起 ——
-            // 后者直接 show 也是对的（show_palette 幂等）。
-            invoke("show_palette").catch(console.error);
-          }
+          // 按下后球可能已经被隐藏（这一下点的正是右键菜单里的「隐藏悬浮球」，且菜单
+          // 被屏幕边界上推后落进了球体热区）：此时 mouseup 仍会发出 orb-mouseup，
+          // 但隐藏的球不能弹面板，否则表现为「球没了，面板却在原位置冒出来」。
+          void win
+            .isVisible()
+            .catch(() => false)
+            .then((visible) => {
+              if (!visible) return;
+              if (isPaletteOpenRef.current) {
+                // 面板（曾经）开过 ⇒ 这一下是「开合切换」，交给面板自己裁决：它用**原生
+                // is_visible** 判断真值，比这里的 ref 可靠 —— 截图/长截图等流程会不经前端
+                // 直接把面板 hide 掉，那种情况下 ref 会残留成"已展开"。
+                // 另外球窗是 focusable(false)，点它不会改变前台窗口，面板的「失焦自动隐藏」
+                // 分支不会触发 —— 不主动收起就没有任何路径能关掉它。
+                emit("palette-toggle-requested").catch(console.error);
+              } else {
+                // ref 为 false 有两种情况：面板还没被创建过（必须 show），或面板已收起 ——
+                // 后者直接 show 也是对的（show_palette 幂等）。
+                invoke("show_palette").catch(console.error);
+              }
+            });
         }, 80);
         return;
       }

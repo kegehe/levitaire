@@ -2,7 +2,13 @@ import { act, fireEvent, render } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
-import { clearMockListeners, emitMockEvent, menuState, mockStartDragging } from "../test/tauri-mock";
+import {
+  clearMockListeners,
+  emitMockEvent,
+  menuState,
+  mockIsVisible,
+  mockStartDragging,
+} from "../test/tauri-mock";
 import { ensureScreenshotWindow, showContextMenu } from "../utils/toolWindows";
 import FloatingOrb from "./FloatingOrb";
 
@@ -128,6 +134,27 @@ describe("FloatingOrb 右键菜单", () => {
         await vi.advanceTimersByTimeAsync(80);
       });
       expect(mockInvoke).toHaveBeenCalledWith("show_palette");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("球已隐藏时收到残留的 orb-mouseup 不打开面板", async () => {
+    vi.useFakeTimers();
+    try {
+      render(<FloatingOrb />);
+      await act(flush);
+      mockInvoke.mockClear();
+      // 模拟「按下后球被右键菜单隐藏」：抬起事件仍到达，但窗口此刻不可见
+      mockIsVisible.mockResolvedValueOnce(false);
+
+      emitMockEvent("orb-mouseup", true);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(80);
+      });
+
+      expect(mockInvoke).not.toHaveBeenCalledWith("show_palette");
+      expect(mockEmit).not.toHaveBeenCalledWith("palette-toggle-requested");
     } finally {
       vi.useRealTimers();
     }
