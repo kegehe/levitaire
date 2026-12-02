@@ -1,11 +1,11 @@
 {
-  "version": "0.1.9",
-  "notes": "截图选区改原生绘制（快速拖拽不再落后光标）；OCR 支持 Windows 内置引擎自动兜底；滚动导航并入工具面板；长截图控制条自适应、钉图 OCR 取消请求、设置页看门狗快照竞态等一批修复。",
-  "pub_date": "2026-10-28T07:43:17.372Z",
+  "version": "0.1.10",
+  "notes": "新增「文件暂存架」：把文件先放在桌面常驻小面板里，再拖进其他窗口，原文件不动；支持拖入 / 粘贴 / 截图与贴图放入、缩略图、多选排序与清空。计时器支持多个倒计时管理与重命名；待办可跨清单拖拽、导入前预览并自动备份；OCR 结果支持流式翻译与搜索。修复悬浮球隐藏后原位置仍可点击 / 弹面板、截图文字输入按 Esc 丢失标注、长截图描边被截入、录屏临时文件残留等问题；用户数据文件损坏或读不出时改为备份 / 只读保护，不再用空数据覆盖；pnpm 等目录被 junction 重定向时不再导致系统清理整体不可用。大体积数据迁出 Roaming，首次升级会自动在后台迁移。",
+  "pub_date": "2026-12-02T02:57:08.727Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVST1g5b1JFMEtyMHlrOElwSWZJSUlQaHV4R2k5WVBrUkJxS3JtRnovR0JqVGlna051a3F3Q05iZHRvTnJkSS9CUmRRaDFsK3pnZ1N6L2pPUCt5NUsyQkFESE9vUVJzU3c0PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzkzMTczMzk3CWZpbGU6TGV2aXRhaXJlXzAuMS45X3g2NC1zZXR1cC5leGUKamZFdlExcTNLV3JGZlIyME01L2M1S0VGdktOQ090UGJqejlTSnZmQzBZU0trL3o2YjNuT2JLY3NhZm9pdlg4V05IN29PU1ZTVE9YM2daZWhHK3pvRGc9PQo=",
-      "url": "https://github.com/kegehe/levitaire/releases/download/v0.1.9/Levitaire_0.1.9_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVST1g5b1JFMEtyMDE5ck1rM2tGSFQ1ZUZyOEptYmhHZHpLWktBb0JVcnNTd1hkTUdBSm5LdWltQmh6eGNaUkdESXZhZWM5MzVHWGlhM2VGclI3bW5XdWE2TDBXcituV2dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTgwMjI4CWZpbGU6TGV2aXRhaXJlXzAuMS4xMF94NjQtc2V0dXAuZXhlClgwNmZBeEplcEJlbWc3aGx0clNyWXREL1FHdDZ1eGRBL3Z0alJPVW9EVVBYaWhvbE5HeXJKb0EwR1VZMWVyb3BaWnNQYUdZdTN6N0lPcUpCeFR6M0F3PT0K",
+      "url": "https://github.com/kegehe/levitaire/releases/download/v0.1.10/Levitaire_0.1.10_x64-setup.exe"
     }
   }
 }
