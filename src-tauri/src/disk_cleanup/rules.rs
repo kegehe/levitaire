@@ -5,6 +5,11 @@
 //! ★ 内置兜底表与外部表走**同一个校验函数**。它的存在只是为了让"签名校验失败且本地
 //! 没有上一份可用规则"时不至于功能全空 —— **不能因为是自带的就免检**，否则它就成了
 //! 绕过校验器的后门（§7.1）。`builtin_table_passes_the_same_validator` 用例钉住这一点。
+//!
+//! 唯一的例外是「目标目录在当前机器上被重解析点指到白名单之外」：这是机器状态
+//! （例如用户把 `%LOCALAPPDATA%\pnpm` 做成指向别的盘符的 junction），不是规则表
+//! 被篡改。内置表加载时只跳过这一条并告警，避免一条本地不可用的目录让整张表连同
+//! 系统清理功能一起失效。外部表仍整表拒绝（见 `validate` 与 `load_builtin`）。
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -280,7 +285,27 @@ fn user_data_roots() -> Result<Vec<PathBuf>, RuleError> {
 /// 校验整张规则表。任一规则不合格即整表拒绝 —— 不做"跳过坏的那条"的局部容错，
 /// 那会让"规则表被篡改"这件事静默地只损失一条（§17 验收第 6 条要求保留上一份可用规则，
 /// 而不是保留半张表）。
+///
+/// 外部（可热更新）规则表走这条严格路径。内置表的本地目录重定向例外见
+/// [`load_builtin`]。
 pub fn validate(set: &RuleSet, profile: &SafetyProfile) -> Result<Vec<CleanRule>, RuleError> {
+    validate_with_policy(set, profile, UnavailableTargetPolicy::RejectTable)
+}
+
+/// 单条规则的「目标在当前机器上暂时不可解析」时怎么处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnavailableTargetPolicy {
+    /// 整表拒绝（外部规则表：可能被篡改，不能悄悄只损失一条）。
+    RejectTable,
+    /// 只跳过这一条并告警（内置表：目录被 junction 重定向是机器状态，不是篡改）。
+    SkipRule,
+}
+
+fn validate_with_policy(
+    set: &RuleSet,
+    profile: &SafetyProfile,
+    unavailable: UnavailableTargetPolicy,
+) -> Result<Vec<CleanRule>, RuleError> {
     if set.schema_version > SUPPORTED_SCHEMA_VERSION {
         return Err(RuleError::SchemaTooNew {
             found: set.schema_version,
@@ -295,10 +320,50 @@ pub fn validate(set: &RuleSet, profile: &SafetyProfile) -> Result<Vec<CleanRule>
     let user_data = user_data_roots()?;
 
     let mut seen: HashSet<&str> = HashSet::new();
+    let mut accepted: Vec<CleanRule> = Vec::with_capacity(set.rules.len());
     for rule in &set.rules {
-        validate_one(rule, profile, &roots, &user_data, &mut seen)?;
+        match validate_one(rule, profile, &roots, &user_data, &mut seen) {
+            Ok(()) => accepted.push(rule.clone()),
+            Err(error)
+                if unavailable == UnavailableTargetPolicy::SkipRule
+                    && is_locally_unavailable(&error) =>
+            {
+                if let RuleError::TargetRejected {
+                    id,
+                    source: SafetyError::RootRedirected { path, component },
+                } = &error
+                {
+                    crate::utils::logger::log(
+                        "disk-cleanup",
+                        &format!(
+                            "跳过规则 {id}：目标目录 {path} 经重解析点 {component} 指向允许清理的根之外"
+                        ),
+                    );
+                }
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(set.rules.clone())
+    // 跳过后不能退化成一整张空表：那等于把功能静默关掉（§15.3 最后一条）。
+    if accepted.is_empty() {
+        return Err(RuleError::Empty);
+    }
+    Ok(accepted)
+}
+
+/// 这条规则是不是只是「在本机当前解析不到」——而不是规则表本身有问题。
+///
+/// 只认 `RootRedirected`：目标路径上有一层是 junction / symlink，穿过去会落到允许
+/// 清理的根之外。它由用户的目录布局决定，同一份规则表在别的机器上可能是好的。
+/// 红线、用户数据、白名单外、重复 id 等一律不算，必须整表拒绝。
+fn is_locally_unavailable(error: &RuleError) -> bool {
+    matches!(
+        error,
+        RuleError::TargetRejected {
+            source: SafetyError::RootRedirected { .. },
+            ..
+        }
+    )
 }
 
 fn validate_one<'a>(
@@ -408,6 +473,18 @@ pub fn parse_and_validate(
     validate(&set, profile)
 }
 
+/// 加载内置兜底规则表。
+///
+/// 与外部表走同一个校验器，但「目标目录在当前机器上被重解析点指到白名单之外」时
+/// 只跳过该条并告警：例如用户把 `%LOCALAPPDATA%\pnpm` 做成指向 `D:\...` 的 junction。
+/// 这不是规则表被篡改，却足以让整张内置表校验失败 —— 结果是系统清理整体不可用。
+/// 其余任何校验错误仍然整表拒绝。
+pub fn load_builtin(profile: &SafetyProfile) -> Result<Vec<CleanRule>, RuleError> {
+    let set: RuleSet =
+        serde_json::from_str(builtin_json()).map_err(|e| RuleError::Parse(e.to_string()))?;
+    validate_with_policy(&set, profile, UnavailableTargetPolicy::SkipRule)
+}
+
 /// 加载生效的规则表。
 ///
 /// 顺序：资源目录里的副本（可热更新）→ 校验通过就用它；否则退回内置表。
@@ -433,7 +510,7 @@ pub fn load_effective(resource_dir: Option<&Path>) -> Result<Vec<CleanRule>, Rul
         }
     }
 
-    parse_and_validate(builtin_json(), profile)
+    load_builtin(profile)
 }
 
 // ── 护栏 ────────────────────────────────────────────────────────────────

@@ -449,3 +449,45 @@ fn purge_roots_are_derived_and_contain_the_user_level_battlefields() {
         "允许根里缺少 %TEMP%"
     );
 }
+
+// ── 「本机解析不到」的放行边界 ─────────────────────────────────────────
+
+/// 只有「目标目录被重解析点指到白名单之外」才算本机暂时不可用。
+///
+/// 这条边界决定内置表能否跳过个别规则：放宽成任何 `TargetRejected` 都会把
+/// 「规则表被篡改成指向 C:\Windows」也一起静默吞掉。
+#[test]
+fn only_redirected_targets_count_as_locally_unavailable() {
+    let redirected = RuleError::TargetRejected {
+        id: "t".into(),
+        source: SafetyError::RootRedirected {
+            path: r"C:\Users\x\AppData\Local\pnpm\store".into(),
+            component: r"C:\Users\x\AppData\Local\pnpm".into(),
+        },
+    };
+    assert!(is_locally_unavailable(&redirected));
+
+    let dangerous = [
+        RuleError::TargetRejected {
+            id: "t".into(),
+            source: SafetyError::RedLine {
+                path: r"C:\Windows\System32".into(),
+                root: r"C:\Windows".into(),
+            },
+        },
+        RuleError::TargetRejected {
+            id: "t".into(),
+            source: SafetyError::UnresolvablePath {
+                path: r"C:\missing".into(),
+                code: 5,
+            },
+        },
+        RuleError::DuplicateId { id: "t".into() },
+    ];
+    for error in dangerous {
+        assert!(
+            !is_locally_unavailable(&error),
+            "这类错误仍应整表拒绝，不能跳过：{error}"
+        );
+    }
+}

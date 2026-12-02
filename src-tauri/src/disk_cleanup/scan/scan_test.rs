@@ -282,7 +282,9 @@ fn the_not_installing_guard_blocks_the_rule_when_a_reboot_is_pending() {
 
 fn builtin_rule(id: &str) -> rules::CleanRule {
     let profile = SafetyProfile::global().expect("派生失败");
-    rules::parse_and_validate(rules::builtin_json(), profile)
+    // 用 load_builtin 而不是 parse_and_validate：本机某条目标目录被 junction
+    // 重定向时，内置表允许跳过那一条，不能因此让整个测试辅助函数失败。
+    rules::load_builtin(profile)
         .expect("内置规则表没通过校验器")
         .into_iter()
         .find(|rule| rule.id == id)

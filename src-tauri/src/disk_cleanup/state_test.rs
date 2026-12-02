@@ -380,7 +380,7 @@ fn a_red_lined_directory_cannot_be_issued_a_discovery_id() {
 #[test]
 fn the_unrecoverable_confirmation_is_enforced_by_the_backend() {
     let profile = safety::SafetyProfile::global().expect("派生失败");
-    let rules = rules::parse_and_validate(rules::builtin_json(), profile).expect("内置表");
+    let rules = rules::load_builtin(profile).expect("内置表");
     let recycle = rules
         .iter()
         .find(|rule| rule.id == "recycle-bin")

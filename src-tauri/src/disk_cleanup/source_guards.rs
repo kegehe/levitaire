@@ -643,11 +643,14 @@ fn restart_manager_is_only_used_for_diagnostics() {
 ///
 /// 它存在的意义只是"签名校验失败且本地没有上一份可用规则"时不至于功能全空；
 /// 免检就等于给自己留了一个绕过校验器的后门（§7.1）。
+///
+/// 用 `load_builtin` 而不是 `parse_and_validate`：内置表允许跳过「目标目录被
+/// junction 指到白名单之外」的那一条（机器状态，不是篡改），其余错误仍整表拒绝。
+/// 逐条校验逻辑与外部表完全相同。
 #[test]
 fn builtin_table_passes_the_same_validator() {
     let profile = super::safety::SafetyProfile::global().expect("本机应当能派生红线");
-    let rules = super::rules::parse_and_validate(super::rules::builtin_json(), profile)
-        .expect("内置规则表没通过校验器");
+    let rules = super::rules::load_builtin(profile).expect("内置规则表没通过校验器");
     assert!(!rules.is_empty(), "内置规则表不该是空的");
 
     // 能解析出来不等于每条都合理，把关键约束再钉一遍
@@ -684,7 +687,7 @@ fn builtin_table_passes_the_same_validator() {
 #[test]
 fn builtin_table_has_unique_ids_and_the_expected_first_batch() {
     let profile = super::safety::SafetyProfile::global().expect("派生失败");
-    let rules = super::rules::parse_and_validate(super::rules::builtin_json(), profile).unwrap();
+    let rules = super::rules::load_builtin(profile).expect("内置表");
 
     let mut ids: Vec<&str> = rules.iter().map(|r| r.id.as_str()).collect();
     ids.sort_unstable();
