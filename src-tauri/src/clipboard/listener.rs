@@ -129,7 +129,8 @@ fn run_listener_message_loop() {
         crate::utils::logger::log("clipboard", "clipboard format listener installed");
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).into() {
+        // -1 是错误码；BOOL(-1).into() 为 true，会把错误变成 100% CPU 空转。
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

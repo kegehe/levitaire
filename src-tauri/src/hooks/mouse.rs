@@ -1161,7 +1161,9 @@ pub fn start_hook(app_handle: tauri::AppHandle) {
                 );
                 crate::utils::logger::log("mouse", &format!("Mouse hook installed: {:?}", h));
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).into() {}
+                // GetMessageW 返回 -1（BOOL(-1)）表示出错；直接转 bool 会得到 true，
+                // 一旦系统返回 -1 就会空转成 100% CPU 的死循环。只把正数当作「还有消息」。
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
                 crate::utils::logger::log("mouse", "GetMessageW loop exited, cleaning up hook");
                 // 循环退出后清理钩子
                 stop_hook();

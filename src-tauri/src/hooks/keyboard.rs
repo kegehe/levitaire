@@ -57,7 +57,9 @@ pub fn start_keyboard_hook(app_handle: tauri::AppHandle) {
                 crate::utils::logger::log("keyboard", "Keyboard hook installed");
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).into() {}
+                // GetMessageW 的 -1 是错误码而非「有消息」；BOOL(-1).into() 为 true，
+                // 会把错误变成 100% CPU 空转。
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {}
                 crate::utils::logger::log("keyboard", "Keyboard hook message loop exited");
             }
             Err(e) => {
@@ -116,6 +118,17 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                 || crate::commands::is_screenshot_starting();
             let ctrl_pressed = (GetKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0;
             let shift_pressed = (GetKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
+            // AltGr 在部分键盘布局上是右键 Alt（VK_RMENU），通用 VK_MENU 不一定能反映，
+            // 三个一起查，确保 AltGr 组合不会被当成普通 Ctrl+C。
+            let alt_pressed = ((GetKeyState(VK_MENU.0 as i32) as u16)
+                | (GetKeyState(VK_LMENU.0 as i32) as u16)
+                | (GetKeyState(VK_RMENU.0 as i32) as u16))
+                & 0x8000
+                != 0;
+            let win_pressed = ((GetKeyState(VK_LWIN.0 as i32) as u16)
+                | (GetKeyState(VK_RWIN.0 as i32) as u16))
+                & 0x8000
+                != 0;
             if in_recording && ctrl_pressed && shift_pressed && (vk_code == 0x53 || vk_code == 0x50)
             {
                 if KB_STATE
@@ -283,7 +296,16 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
             // Ctrl+C detection — only trigger outside screenshot/recording modes.
             // In those modes the overlay consumes selection; popping up the text
             // toolbar would interfere with the active tool.
-            if vk_code == 0x43 && !in_recording && !in_screenshot && ctrl_pressed {
+            // 只认「纯 Ctrl+C」：Ctrl+Shift+C（终端复制、带格式复制）、Ctrl+Alt+C
+            // （AltGr 组合）都不该被当成一次普通复制去弹工具栏。
+            if vk_code == 0x43
+                && !in_recording
+                && !in_screenshot
+                && ctrl_pressed
+                && !shift_pressed
+                && !alt_pressed
+                && !win_pressed
+            {
                 // #4: 用 AtomicBool 做 debounce，防止快速连按创建大量线程
                 if KB_STATE
                     .processing

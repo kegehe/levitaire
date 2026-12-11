@@ -1,13 +1,5 @@
 use super::*;
 
-#[tauri::command]
-pub fn get_selection() -> Result<Option<SelectionInfo>, String> {
-    crate::utils::logger::log("commands", "get_selection command called");
-    let result = crate::automation::get_current_selection().map_err(|e| e.to_string());
-    crate::utils::logger::log("commands", &format!("get_selection result: {:?}", result));
-    result
-}
-
 /// 通过恢复原始窗口焦点 + 模拟 Ctrl+C 来复制选区内容
 /// 这样可以保留富文本、图片等完整格式
 #[tauri::command]
@@ -16,21 +8,6 @@ pub async fn copy_selection() -> Result<(), String> {
     tokio::task::spawn_blocking(crate::automation::copy_selection_via_simulation)
         .await
         .map_err(|e| format!("copy_selection task failed: {}", e))?
-}
-
-#[tauri::command]
-pub fn get_toolbar_position() -> Result<crate::automation::Point, String> {
-    crate::automation::get_mouse_position().map_err(|e| e.to_string())
-}
-
-#[tauri::command]
-pub fn show_toolbar(app: tauri::AppHandle) -> Result<(), String> {
-    if let Some(window) = app.get_webview_window("toolbar") {
-        window.show().map_err(|e| e.to_string())?;
-        window.set_focus().map_err(|e| e.to_string())?;
-    }
-    crate::hooks::set_toolbar_visible(true);
-    Ok(())
 }
 
 #[tauri::command]

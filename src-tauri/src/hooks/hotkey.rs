@@ -17,8 +17,8 @@ use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN, VK_F1, VK_F10,
-    VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+    VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, PostMessageW, PostQuitMessage,
@@ -189,7 +189,8 @@ fn run_hotkey_message_loop() {
         crate::utils::logger::log("hotkey", "hotkey sink window created");
 
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).into() {
+        // 同上：-1 是错误码，不能当成「有消息」继续循环。
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -341,7 +342,8 @@ fn register_hotkey_inner(slot: HotkeySlotId, hotkey: &str) -> Result<(), String>
         match RegisterHotKey(
             Some(hwnd),
             hotkey_id,
-            windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(mods),
+            // MOD_NOREPEAT：按住热键时只在首次按下触发一次，避免连发截图/录屏。
+            windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT.0),
             vk as u32,
         ) {
             Ok(_) => {
@@ -377,7 +379,7 @@ fn register_hotkey_inner(slot: HotkeySlotId, hotkey: &str) -> Result<(), String>
                             Some(hwnd),
                             hotkey_id,
                             windows::Win32::UI::Input::KeyboardAndMouse::HOT_KEY_MODIFIERS(
-                                old_mods,
+                                old_mods | MOD_NOREPEAT.0,
                             ),
                             old_vk as u32,
                         )

@@ -106,7 +106,17 @@ export function useAiOptimize(): UseAiOptimizeReturn {
       unlistenRef.current = null;
 
       // 先注册事件监听器，再发起 invoke
-      const accumulatedRef = { current: "" };
+      // 流式增量先存进数组，渲染/结束时再 join。直接 `+=` 拼接会在长文本下
+      // 每次 chunk 都复制整串，退化成 O(n²)。
+      const chunks: string[] = [];
+      const flushChunks = () => {
+        // 定时器可能在「取消/开始新请求」之后才被事件循环执行；此时旧闭包
+        // 不能把旧请求的文本写回共享 ref，否则会短暂覆盖新请求的结果。
+        if (disposedRef.current || requestIdRef.current !== thisRequestId || !loadingRef.current)
+          return;
+        streamedTextRef.current = chunks.join("");
+        flushStreamedText();
+      };
 
       try {
         const unlisten = await listen<{
@@ -135,20 +145,20 @@ export function useAiOptimize(): UseAiOptimizeReturn {
             switch (type) {
               case "chunk":
                 if (data) {
-                  accumulatedRef.current += data;
-                  streamedTextRef.current = accumulatedRef.current;
+                  chunks.push(data);
                   streamedChunkCountRef.current += 1;
                   if (streamedChunkCountRef.current <= 2) {
                     // Keep short responses immediately responsive; longer streams
                     // are coalesced to keep React rendering below the network rate.
+                    streamedTextRef.current = chunks.join("");
                     setOptimizedText(streamedTextRef.current);
                   } else if (textFlushTimerRef.current === null) {
-                    textFlushTimerRef.current = setTimeout(flushStreamedText, 50);
+                    textFlushTimerRef.current = setTimeout(flushChunks, 50);
                   }
                 }
                 break;
               case "done":
-                flushStreamedText();
+                flushChunks();
                 setIsLoading(false);
                 loadingRef.current = false;
                 activeRequestIdRef.current = null;
@@ -156,7 +166,7 @@ export function useAiOptimize(): UseAiOptimizeReturn {
                 unlistenRef.current = null;
                 break;
               case "error":
-                flushStreamedText();
+                flushChunks();
                 setErrorMessage(data || "AI 调用失败");
                 setIsLoading(false);
                 loadingRef.current = false;
@@ -190,7 +200,7 @@ export function useAiOptimize(): UseAiOptimizeReturn {
         if (disposedRef.current || requestIdRef.current !== thisRequestId || !loadingRef.current)
           return;
         const msg = typeof err === "string" ? err : String(err);
-        flushStreamedText();
+        flushChunks();
         // 仅在尚未通过事件收到错误时设置
         setErrorMessage((prev) => prev || msg || "AI 调用失败，请检查配置");
         setIsLoading(false);

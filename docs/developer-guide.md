@@ -15,16 +15,16 @@
 
 ## 项目概述
 
-Levitaire 是一个 Windows 悬浮工具，采用 Rust + Tauri 技术栈，主要用于选中文字后显示工具栏，提供剪切、复制等功能。
+Levitaire 是一个 Windows 悬浮工具，采用 Rust + Tauri 技术栈。选中文字后自动弹出工具栏，提供复制、搜索、翻译、AI 优化、文本转换、二维码、朗读等文字工具；另由悬浮球唤起截图、录屏、OCR、时间工具、系统监控等桌面工具。
 
 ### 技术栈
 
 - **后端语言**: Rust
-- **前端**: HTML/CSS/JS (通过 Tauri WebView)
-- **框架**: Tauri 2.0
+- **前端**: React 18 + TypeScript + Vite（通过 Tauri WebView）
+- **框架**: Tauri 2.x
 - **Windows API**: windows-rs crate
-- **包管理**: Cargo
-- **前端构建**: npm/pnpm
+- **包管理**: Cargo（后端）
+- **前端构建**: npm（`package.json` 的 `packageManager` 锁定 npm）
 
 ---
 
@@ -110,12 +110,14 @@ Levitaire/
 │   │   ├── registry.ts                 # 工具注册表（新增工具在此登记）
 │   │   ├── text-toolbar/ screenshot/ recording/ quick-input/
 │   │   ├── timer/ system-monitor/ todo/ sticky-note/
-│   │   └── sketch/ utility-hub/ scroll-navigator/ color-picker/
-│   ├── constants/ hooks/ utils/        # 常量、hooks、纯函数工具
+│   │   ├── sketch/ utility-hub/ scroll-navigator/
+│   │   └── system-cleaner/ file-shelf/
+│   ├── constants/ hooks/ utils/ test/   # 常量、hooks、纯函数工具、源码级守卫测试
 │   └── styles/                         # 主题与设计 token
 │
 ├── docs/                               # 文档
 ├── scripts/                            # 发版脚本 release.mjs 等
+├── index.html                          # 前端入口页面（Vite 入口）
 └── README.md
 ```
 
@@ -171,16 +173,15 @@ Levitaire/
 
 ### 3. 剪贴板管理模块 (clipboard/)
 
-负责剪切和复制操作。
+负责剪贴板的读写与监听。工具栏没有剪切功能，剪切只出现在可编辑区域的右键菜单里（前端 `utils/textContextMenu.ts`）。
 
 **职责：**
-- 复制文字到剪贴板
-- 剪切文字（复制 + 删除）
+- 复制文字 / 图片 / GIF 到剪贴板
 - 读取剪贴板内容
+- 监听剪贴板变化，追加到快速输入转盘的剪贴板历史（自写内容通过 `mark_self_write` 排除）
 
 **关键类型：**
-- `ClipboardManager`: 剪贴板管理器
-- `ClipboardError`: 错误类型
+- `ClipboardManager`: 剪贴板管理器（`copy` / `get_text` / `copy_image` / `copy_gif` 等，错误以 `Box<dyn Error>` 返回）
 
 ### 4. 工具模块与注册表 (tools/ + registry.ts)
 
@@ -794,13 +795,13 @@ git add latest.json && git commit -m "chore: 更新在线升级清单至 v0.1.8"
 ### 官方文档
 
 - [Rust 官方文档](https://doc.rust-lang.org/)
-- [Tauri 官方文档](https://tauri.app/v1/guides/)
+- [Tauri 官方文档](https://tauri.app/)（本项目使用 Tauri 2.x）
 - [windows-rs 文档](https://microsoft.github.io/windows-rs/)
 
 ### 学习资源
 
 - [Rust 程序设计语言](https://kaisery.github.io/trpl-zh-cn/)
-- [Tauri 教程](https://tauri.app/v1/tutorials/)
+- [Tauri 教程](https://tauri.app/start/)
 - [Windows API 参考](https://docs.microsoft.com/zh-cn/windows/win32/apiindex/)
 
 ### 工具推荐
@@ -818,4 +819,4 @@ git add latest.json && git commit -m "chore: 更新在线升级清单至 v0.1.8"
 
 ---
 
-**最后更新**: 2024 年
+**最后更新**: 2026 年 12 月

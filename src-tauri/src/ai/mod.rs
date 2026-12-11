@@ -83,6 +83,31 @@ impl AiServiceInner {
             return Ok(client.clone());
         }
         let client = reqwest::Client::builder()
+            // Anthropic 使用自定义头 x-api-key；reqwest 跨主机重定向时只会剥离
+            // Authorization/Cookie 等固定头，不会剥离 x-api-key，恶意或配错的
+            // base_url 返回一次 302 就能把 Key 带到别的域名。这里只跟随同主机重定向
+            // （http→https、路径补斜杠等正常场景），跨主机一律停止。
+            .redirect(reqwest::redirect::Policy::custom(|attempt| {
+                // 自定义策略不会继承默认的 10 次上限，这里自己兜底，避免同主机
+                // 循环重定向时无限跟随。
+                if attempt.previous().len() >= 10 {
+                    return attempt.stop();
+                }
+                // 与上一跳比较（不能用第一跳）：http→https 升级后若再被重定向回
+                // http，仍必须阻断，否则 Key 会以明文发出。
+                let previous_hop = attempt.previous().last();
+                let same_host = previous_hop
+                    .is_some_and(|previous| previous.host_str() == attempt.url().host_str());
+                // 同主机也不允许 https → http。
+                let downgrade_to_plain_http = previous_hop.is_some_and(|previous| {
+                    previous.scheme() == "https" && attempt.url().scheme() != "https"
+                });
+                if same_host && !downgrade_to_plain_http {
+                    attempt.follow()
+                } else {
+                    attempt.stop()
+                }
+            }))
             .timeout(std::time::Duration::from_secs(120))
             .build()
             .map_err(|e| format!("无法创建 HTTP 客户端: {}", e))?;

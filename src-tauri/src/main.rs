@@ -713,12 +713,9 @@ fn main() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            commands::get_selection,
             commands::copy_text,
             commands::clipboard_read_text,
             commands::copy_selection,
-            commands::get_toolbar_position,
-            commands::show_toolbar,
             commands::hide_toolbar,
             commands::show_orb,
             commands::hide_orb,
@@ -795,7 +792,6 @@ fn main() {
             commands::show_tool_config,
             commands::exit_app,
             commands::restart_app,
-            commands::call_ai,
             commands::call_ai_stream,
             commands::cancel_ai_stream,
             updater::get_update_status,

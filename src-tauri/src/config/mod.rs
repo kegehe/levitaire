@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -505,7 +506,11 @@ impl ConfigManager {
         // 确保配置文件存在。只读时不得写回：原文件可能完好，
         // 用默认值覆盖会让热键、工具开关、API Key 等设置一次性丢失。
         if !manager.is_readonly() {
-            let _ = manager.save_config();
+            if let Err(error) = manager.save_config() {
+                // 首次启动/文件不存在时写盘失败（磁盘只读、路径不可写）不应静默：
+                // 用户会以为设置保存成功，重启后却发现全部回到默认值。
+                crate::utils::logger::log("config", &format!("初始化配置文件写入失败: {}", error));
+            }
         }
         manager
     }
@@ -718,7 +723,18 @@ impl ConfigManager {
         let temp_path = self
             .config_path
             .with_extension(format!("json.{}.tmp", std::process::id()));
-        fs::write(&temp_path, content).map_err(|e| format!("写入临时配置文件失败: {}", e))?;
+        // 先写临时文件并落盘（sync_all），再原子 rename。只 write + rename 的话，
+        // 断电/强杀时 NTFS 可能只保住了 rename 元数据，留下 0 字节或半截配置，
+        // 下次启动就会被当作损坏文件备份、用户设置全丢。
+        let mut temp_file =
+            fs::File::create(&temp_path).map_err(|e| format!("写入临时配置文件失败: {}", e))?;
+        temp_file
+            .write_all(content.as_bytes())
+            .map_err(|e| format!("写入临时配置文件失败: {}", e))?;
+        temp_file
+            .sync_all()
+            .map_err(|e| format!("同步临时配置文件失败: {}", e))?;
+        drop(temp_file);
         if let Err(e) = fs::rename(&temp_path, &self.config_path) {
             let _ = fs::remove_file(&temp_path);
             return Err(format!("替换配置文件失败: {}", e));

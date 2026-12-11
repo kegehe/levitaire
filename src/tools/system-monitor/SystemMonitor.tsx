@@ -5,6 +5,7 @@ import { LogicalSize } from "@tauri-apps/api/dpi";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import Icon from "../../components/Icon";
 import {
+  DEFAULT_SYSTEM_MONITOR_CONFIG,
   DEFAULT_SYSTEM_MONITOR_LAYOUT,
   MONITOR_MINI_SIZE,
   fetchSystemMonitorConfig,
@@ -24,7 +25,7 @@ import {
 import { formatBytes, formatRate, formatUptime } from "../../utils/formatBytes";
 import { persistWindowPositionOnMove } from "../../utils/windowPosition";
 import { clampWindowToWorkArea } from "../../utils/panelWindow";
-import { MONITOR_HISTORY_LEN } from "./Sparkline";
+import { MONITOR_WINDOW_MS, monitorHistoryLen } from "./Sparkline";
 import {
   METRIC_COLOR,
   LayoutGrid,
@@ -129,7 +130,7 @@ interface HistoryRefs {
  * **这是唯一的格式化入口**：四套布局只负责摆位置，不再各算一遍数值 ——
  * 否则「同一台机器在不同样式下显示不同的数字」这类漂移极难发现。
  */
-function buildView(stats: MonitorStats, history: HistoryRefs): MonitorView {
+function buildView(stats: MonitorStats, history: HistoryRefs, capacity: number): MonitorView {
   const memPercent = stats.mem_total > 0 ? (stats.mem_used / stats.mem_total) * 100 : 0;
   const cpuPercent = Math.round(stats.cpu_usage_total);
   const coreCount = stats.cpu_usage_per_core.length;
@@ -229,6 +230,8 @@ function buildView(stats: MonitorStats, history: HistoryRefs): MonitorView {
 
   return {
     metrics,
+    // 曲线横轴按时间换算用：当前刷新档位在固定时间窗内的采样点数（见 monitorHistoryLen）
+    capacity,
     // 磁盘行不再带 "· SSD/HDD"：它是几乎不变的静态属性，却要在 278px 里跟
     // 「挂载点 + 占用条 + 容量」抢宽度（旧实现的容量文字因此常年被省略号吃掉）。
     disks: stats.disks.map((disk) => {
@@ -272,6 +275,7 @@ const PLACEHOLDER_VIEW: MonitorView = {
   disks: [],
   battery: null,
   uptime: "",
+  capacity: monitorHistoryLen(DEFAULT_SYSTEM_MONITOR_CONFIG.intervalMs),
 };
 
 function SystemMonitor() {
@@ -282,6 +286,8 @@ function SystemMonitor() {
   const configVersionRef = useRef(0);
 
   const historyRef = useRef<HistoryRefs>({ cpu: [], mem: [], gpu: [], net: [], diskio: [] });
+  /** 上一帧的 timestamp_ms：用来发现"两帧之间隔了整整一个时间窗"的断层 */
+  const lastFrameMsRef = useRef<number | null>(null);
   const monitorBodyRef = useRef<HTMLDivElement>(null);
   /** 配置写入队列（串行落盘，见 applyConfig） */
   const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
@@ -303,6 +309,14 @@ function SystemMonitor() {
    * 三条都走这里，就不会再出现只更新一半的情况。
    */
   const commitConfig = (next: SystemMonitorConfig) => {
+    const previous = configRef.current;
+    // 刷新间隔变了，缓冲里剩下的都是**旧间隔**的采样点：按新容量接着画，同一条曲线里就会
+    // 混着两种时间尺度（5 分钟前的点与 5 秒前的点挤在一起）。清空重攒最诚实。
+    // 首次写入（previous 为空）也走这一支：配置读回来之前若已收到过帧，那些点是按默认
+    // 1 秒档攒的，与真实档位对不上。挂载时缓冲本来就是空的，这一支是空操作。
+    if (previous?.intervalMs !== next.intervalMs) {
+      historyRef.current = { cpu: [], mem: [], gpu: [], net: [], diskio: [] };
+    }
     configRef.current = next;
     setConfig(next);
   };
@@ -312,9 +326,23 @@ function SystemMonitor() {
   const win = useMemo(() => getCurrentWebviewWindow(), []);
 
   const pushSample = (sample: MonitorStats) => {
+    // 容量随刷新档位变（时间窗约 1 分钟，见 monitorHistoryLen）：1 秒 60 点 / 2 秒 30 点 /
+    // 5 秒 12 点。读 ref 而不是闭包里的值：配置刚改、下一帧就到了时，缓冲必须立刻按新容量收。
+    const capacity = monitorHistoryLen(
+      configRef.current?.intervalMs ?? DEFAULT_SYSTEM_MONITOR_CONFIG.intervalMs,
+    );
+    // 与上一帧隔了整整一个时间窗（浮窗隐藏后重新显示、系统休眠、采集线程卡住）：缓冲里的点
+    // 已全部落在窗口之外，再按固定时间窗画就是"很久以前的点被当成刚刚"。清空重攒。
+    // 阈值取**整个时间窗**而不是"两个间隔"：一帧的采集耗时因机器而异，短阈值会在慢机器上
+    // 帧帧误判、曲线永远攒不起来。
+    const previousMs = lastFrameMsRef.current;
+    if (previousMs !== null && sample.timestamp_ms - previousMs > MONITOR_WINDOW_MS) {
+      historyRef.current = { cpu: [], mem: [], gpu: [], net: [], diskio: [] };
+    }
+    lastFrameMsRef.current = sample.timestamp_ms;
     // 返回新数组（不可变），让 Sparkline/memo 的浅比较能检测到变化并重绘
     const push = (arr: number[], value: number): number[] => {
-      const next = arr.length >= MONITOR_HISTORY_LEN ? arr.slice(1) : arr.slice();
+      const next = arr.length >= capacity ? arr.slice(arr.length - capacity + 1) : arr.slice();
       next.push(value);
       return next;
     };
@@ -549,11 +577,21 @@ function SystemMonitor() {
     };
   }, []);
 
+  /** 当前刷新档位（配置还没读回来时按默认 1 秒档） */
+  const intervalMs = config?.intervalMs ?? DEFAULT_SYSTEM_MONITOR_CONFIG.intervalMs;
+
   // 视图模型只在采样帧重建（悬停等无关渲染不会重算）。历史数组在 pushSample 里同帧替换
   // 引用，所以这里读 ref.current 与 stats 属于同一条帧，不会错位。
+  // 额外依赖 intervalMs：切刷新档位时历史会被清空（见 commitConfig），得立刻重画，而不是
+  // 等下一帧 —— 5 秒档那就要白等 5 秒。依赖的必须是**间隔本身**而不是换算出来的容量：
+  // 不同间隔可能得到同一个容量（30 秒与 45 秒都是 2 个点），只盯容量会漏掉这次重画，
+  // 旧间隔的曲线会一直挂到下一帧。
   const view = useMemo<MonitorView>(
-    () => (stats ? buildView(stats, historyRef.current) : PLACEHOLDER_VIEW),
-    [stats],
+    () =>
+      stats
+        ? buildView(stats, historyRef.current, monitorHistoryLen(intervalMs))
+        : PLACEHOLDER_VIEW,
+    [stats, intervalMs],
   );
 
   const layoutOption = monitorLayoutOption(layout);

@@ -9,6 +9,7 @@ import {
   type SystemMonitorConfig,
 } from "../../constants/systemMonitorConfig";
 import SystemMonitor from "./SystemMonitor";
+import { monitorHistoryLen } from "./Sparkline";
 
 const mockInvoke = vi.mocked(invoke);
 const mockEmit = vi.mocked(emit);
@@ -347,6 +348,161 @@ describe("系统监控 mini 形态", () => {
       "data-level",
       "crit",
     );
+  });
+});
+
+describe("系统监控 曲线时间窗", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearMockListeners();
+    localStorage.clear();
+    mockInvoke.mockResolvedValue("");
+  });
+
+  /** 第一条折线（CPU 趋势）的采样点 —— polyline 的 points 属性按空格分隔 */
+  function sparkPoints(container: HTMLElement): string[] {
+    const points = container.querySelector(".monitor-spark polyline")?.getAttribute("points") ?? "";
+    return points.trim() === "" ? [] : points.trim().split(/\s+/);
+  }
+
+  /** 各采样点的横坐标（viewBox 单位，整宽 59 = 一个时间窗） */
+  function sparkXs(container: HTMLElement): number[] {
+    return sparkPoints(container).map((point) => Number(point.split(",")[0]));
+  }
+
+  it("容量按时间窗换算：1 秒 60 点 / 2 秒 30 点 / 5 秒 12 点，脏间隔回退到 1 秒档", () => {
+    expect(monitorHistoryLen(1000)).toBe(60);
+    expect(monitorHistoryLen(2000)).toBe(30);
+    expect(monitorHistoryLen(5000)).toBe(12);
+    // 后端把间隔夹到 ≥200ms（MonitorState::set_interval），这里同口径
+    expect(monitorHistoryLen(200)).toBe(300);
+    expect(monitorHistoryLen(50)).toBe(300);
+    // 间隔再长也至少留 2 个点，否则画不出折线
+    expect(monitorHistoryLen(60_000)).toBe(2);
+    expect(monitorHistoryLen(0)).toBe(60);
+    expect(monitorHistoryLen(Number.NaN)).toBe(60);
+  });
+
+  it("三档的曲线都只保留 1 分钟的采样点（5 秒档不再变成 5 分钟）", async () => {
+    for (const [intervalMs, expected] of [
+      [1000, 60],
+      [2000, 30],
+      [5000, 12],
+    ] as const) {
+      const { container, unmount } = await renderMonitor({ layout: "e", intervalMs });
+      for (let i = 0; i < expected + 5; i += 1) emitStats();
+      expect(sparkPoints(container), `${intervalMs}ms 档`).toHaveLength(expected);
+      unmount();
+      clearMockListeners();
+    }
+  });
+
+  it("5 秒档攒满时曲线正好铺满整宽，未攒满时只占左侧（横轴按时间而不是按点数）", async () => {
+    const { container } = await renderMonitor({ layout: "e", intervalMs: 5000 });
+
+    emitStats();
+    emitStats();
+    // 2 个点 = 10 秒，只占整宽的 1/11（59 / 11 ≈ 5.36）
+    expect(sparkXs(container)).toEqual([0, 5.36]);
+
+    for (let i = 0; i < 10; i += 1) emitStats();
+    const full = sparkXs(container);
+    expect(full).toHaveLength(12);
+    expect(full[0]).toBe(0);
+    expect(full[full.length - 1]).toBeCloseTo(59, 2);
+  });
+
+  it("切换刷新间隔后清空历史（新旧采样间隔不混在同一条曲线上）", async () => {
+    const { container } = await renderMonitor({ layout: "e", intervalMs: 1000 });
+    for (let i = 0; i < 5; i += 1) emitStats();
+    expect(sparkPoints(container)).toHaveLength(5);
+
+    await act(async () => {
+      emitMockEvent("levitaire-system-monitor-config-changed", {
+        intervalMs: 5000,
+        displayMode: "full",
+        layout: "e",
+      });
+      await Promise.resolve();
+    });
+    // 旧间隔的 5 个点已作废；缓冲为空时画不出线
+    expect(sparkPoints(container)).toHaveLength(0);
+
+    emitStats();
+    emitStats();
+    expect(sparkPoints(container)).toHaveLength(2);
+  });
+
+  it("隔了整整一个时间窗的断层（浮窗隐藏后重新显示）清空历史，普通抖动不清", async () => {
+    const { container } = await renderMonitor({ layout: "e", intervalMs: 1000 });
+    let now = 1_000_000;
+    for (let i = 0; i < 5; i += 1) emitStats({ timestamp_ms: (now += 1000) });
+    expect(sparkPoints(container)).toHaveLength(5);
+
+    // 采集耗时让两帧隔了 1.3 秒：正常抖动，不该清
+    emitStats({ timestamp_ms: (now += 1300) });
+    expect(sparkPoints(container)).toHaveLength(6);
+
+    // 浮窗隐藏 10 分钟后重新显示：缓冲里的点全部落在时间窗之外
+    emitStats({ timestamp_ms: (now += 10 * 60 * 1000) });
+    expect(sparkPoints(container)).toHaveLength(0);
+    emitStats({ timestamp_ms: (now += 1000) });
+    expect(sparkPoints(container)).toHaveLength(2);
+  });
+
+  it("两个间隔算出同一个容量时，切档也要立刻重画（30 秒与 45 秒都是 2 个点）", async () => {
+    const { container } = await renderMonitor({ layout: "e", intervalMs: 30_000 });
+    emitStats();
+    emitStats();
+    expect(sparkPoints(container)).toHaveLength(2);
+
+    await act(async () => {
+      emitMockEvent("levitaire-system-monitor-config-changed", {
+        intervalMs: 45_000,
+        displayMode: "full",
+        layout: "e",
+      });
+      await Promise.resolve();
+    });
+    // 历史已作废。若视图只盯容量（2 → 2 没变）不重建，这条旧曲线会一直挂到下一帧
+    expect(sparkPoints(container)).toHaveLength(0);
+  });
+
+  it("只改样式或显示模式不清历史（换个布局不该让曲线重攒）", async () => {
+    const { container } = await renderMonitor({ layout: "e", intervalMs: 1000 });
+    for (let i = 0; i < 5; i += 1) emitStats();
+    expect(sparkPoints(container)).toHaveLength(5);
+
+    // 广播后立刻断言是看不出来的：视图没重建，屏幕上还挂着旧数组。得再收一帧才见分晓 ——
+    // 真被清空的话这一帧之后只剩 1 个点，画不出线。
+    let expected = 5;
+    for (const next of [
+      { intervalMs: 1000, displayMode: "full", layout: "b" },
+      { intervalMs: 1000, displayMode: "mini", layout: "b" },
+    ]) {
+      await act(async () => {
+        emitMockEvent("levitaire-system-monitor-config-changed", next);
+        await Promise.resolve();
+      });
+      emitStats();
+      expected += 1;
+      expect(sparkPoints(container), JSON.stringify(next)).toHaveLength(expected);
+    }
+  });
+
+  it("配置读回来之前收到的帧按默认档攒，读回真实档位后作废", async () => {
+    mockMonitorConfig({ layout: "e", intervalMs: 5000 });
+    const { container } = render(<SystemMonitor />);
+    // 监听器同步注册，配置还在 IPC 路上：这一帧按默认 1 秒档入缓冲
+    emitStats();
+
+    await act(async () => {
+      await Promise.resolve();
+    });
+    emitStats();
+    emitStats();
+    // 不作废的话会是 3 个点（1 个默认档的 + 2 个 5 秒档的）
+    expect(sparkPoints(container)).toHaveLength(2);
   });
 });
 

@@ -1,15 +1,31 @@
 import { memo, useMemo } from "react";
 
 /**
- * 环形缓冲容量（采样点数）。
+ * 曲线固定代表的时间窗：无论哪个刷新档位，横轴整宽都约等于「最近 1 分钟」。
  *
- * ⚠️ 这是「60 个采样点」而**不是**「60 秒」：切到 2 秒 / 5 秒档后时间窗会变成 2 / 5 分钟。
- * 曲线本身仍然逐点左移，所以视觉上是连续的；只是横轴的时间尺度随刷新间隔变。
- * （已知遗留，未在本轮处理：要真做时间轴得把 intervalMs 也纳入宽度换算。）
+ * 攒满时首尾两点相隔 `(capacity − 1) × interval`：1 秒档 59 秒、2 秒档 58 秒、5 秒档 55 秒
+ * —— 比整窗少一个间隔，缺的那一个间隔由"下一个还没来的采样"占着。
  */
+export const MONITOR_WINDOW_MS = 60_000;
+
+/** 1 秒档下的环形缓冲容量（采样点数）= 时间窗 ÷ 1 秒；视口宽度按它取，1 秒档的步长正好是 1 */
 export const MONITOR_HISTORY_LEN = 60;
 
-/** 视口宽度 = 采样点数 − 1，于是「1 个 viewBox 单位 = 1 个采样间隔」 */
+/**
+ * 固定时间窗下，某个刷新间隔能放下多少个采样点。
+ *
+ * 横轴按**时间**画而不是按点数画：1 秒档 60 点、2 秒档 30 点、5 秒档 12 点，
+ * 三档的曲线跨度都在 1 分钟以内（59 / 58 / 55 秒）。若固定保留 60 个点，5 秒档会变成
+ * 5 分钟，而界面上没有时间刻度，5 分钟前的缓慢爬升会被看成刚刚的尖峰。
+ */
+export function monitorHistoryLen(intervalMs: number): number {
+  // 与后端同一口径（`MonitorState::set_interval` 把间隔夹到 ≥200ms）；脏值回退到 1 秒档
+  const safe = Number.isFinite(intervalMs) && intervalMs > 0 ? Math.max(intervalMs, 200) : 1000;
+  // 少于 2 个点画不出折线
+  return Math.max(2, Math.round(MONITOR_WINDOW_MS / safe));
+}
+
+/** 视口宽度（viewBox 单位）。整宽 = 一个时间窗，与采样点数无关 */
 const VIEW_WIDTH = MONITOR_HISTORY_LEN - 1;
 
 export interface SparklineProps {
@@ -20,6 +36,15 @@ export interface SparklineProps {
   color: string;
   /** 视口高度（CSS px）。**宽度一律跟随容器**，不再写死像素值 */
   height: number;
+  /**
+   * 环形缓冲容量（当前刷新档位下的采样点数，见 `monitorHistoryLen`）。
+   *
+   * 横轴按它换算成时间：1 个采样间隔 = `VIEW_WIDTH / (capacity − 1)` 个 viewBox 单位，
+   * 于是点数少时曲线只占左侧、攒满后正好铺满 —— 各档位的观感一致。
+   *
+   * **必填**：漏传就等于默认按 1 秒档换算，非 1 秒档的时间轴会悄悄回到「按点数画」。
+   */
+  capacity: number;
   /** 顶部 100% 参考线：0–100% 的指标靠它才能看出"离满还有多远" */
   baseline?: boolean;
   /** 面积渐变填充（默认开）；行式里 16px 高的细折线可以关掉，免得糊成一片 */
@@ -42,6 +67,7 @@ function SparklineBase({
   max,
   color,
   height,
+  capacity,
   baseline = false,
   fill = true,
   className,
@@ -51,18 +77,20 @@ function SparklineBase({
     if (data.length < 2 || max <= 0) {
       return { points: "", areaPath: "", gradientId: id };
     }
+    // 1 个采样间隔占多少 viewBox 单位：攒满时最后一个点正好落在右边缘
+    const step = VIEW_WIDTH / Math.max(1, capacity - 1);
     const coords = data.map((value, index) => {
-      const x = index; // 1 单位 = 1 个采样间隔
+      const x = index * step;
       const y = height - Math.min(Math.max(value, 0) / max, 1) * height;
-      return `${x},${y.toFixed(2)}`;
+      return `${x.toFixed(2)},${y.toFixed(2)}`;
     });
-    const lastX = data.length - 1;
+    const lastX = ((data.length - 1) * step).toFixed(2);
     return {
       points: coords.join(" "),
       areaPath: `M0,${height} L ${coords.join(" L ")} L${lastX},${height} Z`,
       gradientId: id,
     };
-  }, [data, max, height]);
+  }, [data, max, height, capacity]);
 
   return (
     <svg

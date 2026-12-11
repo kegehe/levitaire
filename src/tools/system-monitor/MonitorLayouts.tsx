@@ -61,6 +61,8 @@ export interface MonitorView {
   disks: DiskView[];
   battery: BatteryView | null;
   uptime: string;
+  /** 曲线环形缓冲容量（当前刷新档位在固定时间窗内的采样点数），折线横轴按它换算成时间 */
+  capacity: number;
 }
 
 /* ─── 共用小件 ─────────────────────────────────────────────── */
@@ -159,6 +161,7 @@ export function LayoutRows({ view }: { view: MonitorView }) {
                 data={metric.history}
                 max={metric.max}
                 color={metric.color}
+                capacity={view.capacity}
                 height={16}
                 fill={false}
               />
@@ -204,6 +207,7 @@ export function LayoutGrid({ view }: { view: MonitorView }) {
                 data={metric.history}
                 max={metric.max}
                 color={metric.color}
+                capacity={view.capacity}
                 height={20}
                 fill={isWide(index)}
               />
@@ -239,6 +243,7 @@ export function LayoutHero({ view }: { view: MonitorView }) {
             data={cpu.history}
             max={cpu.max}
             color={cpu.color}
+            capacity={view.capacity}
             height={40}
             baseline
           />
@@ -277,6 +282,7 @@ export function LayoutHero({ view }: { view: MonitorView }) {
               data={metric.history}
               max={metric.max}
               color={metric.color}
+              capacity={view.capacity}
               height={14}
               fill={false}
             />
@@ -316,6 +322,7 @@ export function LayoutTrend({ view }: { view: MonitorView }) {
                 data={metric.history}
                 max={metric.max}
                 color={metric.color}
+                capacity={view.capacity}
                 height={52}
                 fill={false}
               />
@@ -391,6 +398,7 @@ export function LayoutMini({ view }: { view: MonitorView }) {
                 data={metric.history}
                 max={metric.max}
                 color={metric.color}
+                capacity={view.capacity}
                 height={14}
                 fill={false}
               />

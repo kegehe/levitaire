@@ -46,9 +46,7 @@ const svgContent = `<svg width="512" height="512" viewBox="0 0 256 256" fill="no
 // 需要生成的 PNG 尺寸
 const PNG_SIZES = [
   { name: "32x32.png", size: 32 },
-  { name: "64x64.png", size: 64 },
   { name: "128x128.png", size: 128 },
-  { name: "128x128@2x.png", size: 256 },
   { name: "icon.png", size: 512 },
 ];
 

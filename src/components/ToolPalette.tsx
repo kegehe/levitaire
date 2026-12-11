@@ -137,6 +137,10 @@ function ToolPalette() {
     startY: number;
     active: boolean;
   } | null>(null);
+  // 拖拽过程中的实时顺序。pointermove 每帧都会调用 moveTool，若在里面直接写
+  // localStorage，一次拖动会同步写盘几十次；改为拖拽结束时统一持久化。
+  const toolOrderRef = useRef(toolOrder);
+  toolOrderRef.current = toolOrder;
   const [draggingToolId, setDraggingToolId] = useState<string | null>(null);
   const [dragOverToolId, setDragOverToolId] = useState<string | null>(null);
   const lastDragAt = useRef(0);
@@ -511,21 +515,28 @@ function ToolPalette() {
     void applyToAll(false);
   };
 
+  /** 拖拽结束后持久化一次顺序，避免 pointermove 期间每帧写 localStorage。 */
+  const persistToolOrder = () => {
+    try {
+      localStorage.setItem("levitaire-tools-order", JSON.stringify(toolOrderRef.current));
+    } catch {
+      /* 写入失败（配额/隐私模式）时本次会话仍按内存顺序展示 */
+    }
+  };
+
   const moveTool = (fromId: string, toId: string) => {
     if (fromId === toId) return;
     // 分组后面板按类别分段展示，跨类别拖拽会让工具在自身组内的相对位置变得不可预期
     // （扁平 toolOrder 无法表达「插入到别的组的第几个」），故只允许同类别内排序。
     if (categoryById.get(fromId) !== categoryById.get(toId)) return;
-    setToolOrder((current) => {
-      const next = [...current];
-      const from = next.indexOf(fromId);
-      const to = next.indexOf(toId);
-      if (from < 0 || to < 0) return current;
-      next.splice(from, 1);
-      next.splice(to, 0, fromId);
-      localStorage.setItem("levitaire-tools-order", JSON.stringify(next));
-      return next;
-    });
+    const next = [...toolOrderRef.current];
+    const from = next.indexOf(fromId);
+    const to = next.indexOf(toId);
+    if (from < 0 || to < 0) return;
+    next.splice(from, 1);
+    next.splice(to, 0, fromId);
+    toolOrderRef.current = next;
+    setToolOrder(next);
   };
 
   const handleActivate = async (tool: FloatingTool) => {
@@ -791,7 +802,10 @@ function ToolPalette() {
                         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
                           e.currentTarget.releasePointerCapture(e.pointerId);
                         }
-                        if (drag.active) lastDragAt.current = Date.now();
+                        if (drag.active) {
+                          lastDragAt.current = Date.now();
+                          persistToolOrder();
+                        }
                         pointerDrag.current = null;
                         setDraggingToolId(null);
                         setDragOverToolId(null);
@@ -803,7 +817,10 @@ function ToolPalette() {
                           e.currentTarget.releasePointerCapture(e.pointerId);
                         }
                         pointerDrag.current = null;
-                        lastDragAt.current = Date.now();
+                        if (drag.active) {
+                          lastDragAt.current = Date.now();
+                          persistToolOrder();
+                        }
                         setDraggingToolId(null);
                         setDragOverToolId(null);
                       }}
@@ -811,7 +828,10 @@ function ToolPalette() {
                         const drag = pointerDrag.current;
                         if (!drag || drag.pointerId !== e.pointerId) return;
                         pointerDrag.current = null;
-                        lastDragAt.current = Date.now();
+                        if (drag.active) {
+                          lastDragAt.current = Date.now();
+                          persistToolOrder();
+                        }
                         setDraggingToolId(null);
                         setDragOverToolId(null);
                       }}

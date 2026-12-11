@@ -1,28 +1,5 @@
 use super::*;
 
-/// 调用 AI 接口
-#[tauri::command]
-pub async fn call_ai(
-    prompt: String,
-    system_prompt: Option<String>,
-    ai_service: State<'_, crate::ai::AiService>,
-) -> Result<crate::ai::AiResponse, String> {
-    crate::utils::logger::log(
-        "commands",
-        &format!("call_ai 命令被调用, prompt 长度: {} 字节", prompt.len()),
-    );
-    if prompt.len() > MAX_PROMPT_LENGTH {
-        return Err(format!(
-            "prompt 长度超过限制（最大 {} 字节）",
-            MAX_PROMPT_LENGTH
-        ));
-    }
-    if prompt.is_empty() {
-        return Err("prompt 不能为空".to_string());
-    }
-    ai_service.call(&prompt, system_prompt.as_deref()).await
-}
-
 /// 流式调用 AI 接口，通过事件推送文本片段
 #[tauri::command]
 pub async fn call_ai_stream(

@@ -312,19 +312,40 @@ unsafe fn get_range_rect(range: &IUIAutomationTextRange) -> Option<super::Rect> 
         return None;
     }
 
-    let x = *data as i32;
-    let y = *data.add(1) as i32;
-    let width = *data.add(2) as i32;
-    let height = *data.add(3) as i32;
+    // UIA 的多行选区会返回 N 组 (x, y, width, height)，每组对应一行/一个矩形。
+    // 只取第一组会让工具栏压在选区中间，这里求所有有效矩形的并集。
+    let value_count = (*sa).rgsabound[0].cElements as usize;
+    let mut bounds: Option<(f64, f64, f64, f64)> = None;
+    let mut index = 0;
+    while index + 3 < value_count {
+        let x = *data.add(index);
+        let y = *data.add(index + 1);
+        let width = *data.add(index + 2);
+        let height = *data.add(index + 3);
+        index += 4;
+        if !x.is_finite() || !y.is_finite() || width <= 0.0 || height <= 0.0 {
+            continue;
+        }
+        bounds = Some(match bounds {
+            Some((left, top, right, bottom)) => (
+                left.min(x),
+                top.min(y),
+                right.max(x + width),
+                bottom.max(y + height),
+            ),
+            None => (x, y, x + width, y + height),
+        });
+    }
 
     let _ = SafeArrayUnaccessData(sa);
     let _ = SafeArrayDestroy(sa);
 
+    let (left, top, right, bottom) = bounds?;
     Some(super::Rect {
-        x,
-        y,
-        width,
-        height,
+        x: left as i32,
+        y: top as i32,
+        width: (right - left) as i32,
+        height: (bottom - top) as i32,
     })
 }
 
@@ -610,9 +631,21 @@ unsafe fn get_edit_position(hwnd: HWND, sel_start: i32, is_richedit: bool) -> Op
         return None;
     }
 
-    // 解包 POINTL：x 在低 32 位，y 在高 32 位
-    let client_x = (result.0 & 0xFFFFFFFF) as i32;
-    let client_y = ((result.0 >> 32) & 0xFFFFFFFF) as i32;
+    // 解包返回值：RichEdit / 多行 EDIT 返回 POINTL（两个 32 位），
+    // 单行 EDIT 返回 LOWORD=x、HIWORD=y。早期实现一律按 POINTL 解包，
+    // 单行编辑框里会把 x/y 解成垃圾坐标，工具栏落到屏幕外。
+    let is_multiline = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & (ES_MULTILINE as u32) != 0;
+    let (client_x, client_y) = if !is_richedit && !is_multiline {
+        (
+            (result.0 & 0xFFFF) as u16 as i16 as i32,
+            ((result.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+        )
+    } else {
+        (
+            (result.0 & 0xFFFFFFFF) as i32,
+            ((result.0 >> 32) & 0xFFFFFFFF) as i32,
+        )
+    };
 
     // 转换为屏幕坐标
     let mut point = POINT {
@@ -818,8 +851,18 @@ unsafe fn find_value_pattern_for_replace(
 ) -> Result<(), String> {
     // Step 1: 尝试焦点元素本身的 ValuePattern
     if let Ok(vp) = element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId) {
+        // 焦点控件本身是否包含选区文本。若包含，说明它极可能就是目标控件：
+        // 此时替换失败（文本重复、SetValue 被拒）应直接走上层剪贴板兜底，
+        // 不能再去改子控件 —— 否则可能把文本写进搜索框/状态栏之类的其它控件。
+        let contains_text = vp
+            .CurrentValue()
+            .map(|value| value.to_string().contains(&ctx.text))
+            .unwrap_or(false);
         if try_replace_with_value_pattern(element, &vp, ctx, new_text, "focus element").is_ok() {
             return Ok(());
+        }
+        if contains_text {
+            return Err("焦点控件无法安全替换选中文本".to_string());
         }
     }
 
@@ -870,21 +913,20 @@ unsafe fn try_replace_with_value_pattern(
         return Ok(());
     }
 
-    // 安全检查：选中文本在文档中是否唯一出现
-    // UIA ValuePattern 没有字符级定位能力，无法区分文档中多处相同文本
-    // 若选中文本出现多次，替换第一次出现会静默损坏文档内容
-    // 仅对较长的选中文本做重复检查（短文本误判率太高，直接允许替换）
-    if ctx.text.len() >= 6 {
-        let occurrence_count = count_occurrences(&current_value, &ctx.text);
-        if occurrence_count == 0 {
-            return Err("无法在当前文本中定位选中内容，请重新选中文本".to_string());
-        }
-        if occurrence_count > 1 {
-            return Err(format!(
-                "选中文本在文档中出现 {} 次，无法确定替换位置，请重新选中更长的文本片段",
-                occurrence_count
-            ));
-        }
+    // 安全检查：选中文本在文档中是否唯一出现。
+    // UIA ValuePattern 没有字符级定位能力，无法区分文档中多处相同文本；
+    // 只要不唯一就放弃这条通道，让上层回退到能精确替换选区的剪贴板方案。
+    // 这里不能因为文本短就跳过检查：短文本（如单个字母、常见词）恰恰更容易重复，
+    // 替换第一次出现会静默改错位置。
+    let occurrence_count = count_occurrences(&current_value, &ctx.text);
+    if occurrence_count == 0 {
+        return Err("无法在当前文本中定位选中内容，请重新选中文本".to_string());
+    }
+    if occurrence_count > 1 {
+        return Err(format!(
+            "选中文本在文档中出现 {} 次，无法确定替换位置，请重新选中更长的文本片段",
+            occurrence_count
+        ));
     }
 
     // 选中文本唯一出现，安全替换

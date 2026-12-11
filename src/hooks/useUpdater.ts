@@ -29,13 +29,7 @@ export interface UpdateSnapshot {
  *   error       检查 / 下载 / 安装失败
  */
 export type UpdaterStatus =
-  | "idle"
-  | "checking"
-  | "upToDate"
-  | "downloading"
-  | "ready"
-  | "installing"
-  | "error";
+  "idle" | "checking" | "upToDate" | "downloading" | "ready" | "installing" | "error";
 
 export interface UseUpdaterReturn {
   status: UpdaterStatus;
@@ -110,20 +104,35 @@ export function useUpdater(): UseUpdaterReturn {
     const init = async () => {
       // 两者并发注册，且都要等到 —— 否则组件在 `await listen()` 期间卸载时
       // `unlisten` 还没赋值，清理函数拿到 undefined，监听器会永久残留。
-      const [un, snapshot] = await Promise.all([
+      // 用 allSettled：get_update_status 失败时，已经建好的 listener 也必须回收，
+      // 不能因为 Promise.all 整体 reject 就把 unlisten 丢掉。
+      const [unResult, snapshotResult] = await Promise.allSettled([
         listen<UpdateSnapshot>("update-status", (event) => {
           sawEvent = true;
           applySnapshot(event.payload, false);
         }),
         invoke<UpdateSnapshot>("get_update_status"),
       ]);
-      if (disposed) {
-        un();
-        return;
+      if (unResult.status === "fulfilled") {
+        if (disposed) {
+          unResult.value();
+          return;
+        }
+        unlisten = unResult.value;
+      } else {
+        console.error("Failed to subscribe update-status:", unResult.reason);
       }
-      unlisten = un;
-      if (!sawEvent && generationRef.current === generationAtMount) {
-        applySnapshot(snapshot, false);
+      // listen 失败时不会走上面的 disposed 分支；这里再挡一次，
+      // 避免卸载后仍用快照 setState。
+      if (disposed) return;
+      if (
+        snapshotResult.status === "fulfilled" &&
+        !sawEvent &&
+        generationRef.current === generationAtMount
+      ) {
+        applySnapshot(snapshotResult.value, false);
+      } else if (snapshotResult.status === "rejected") {
+        console.error("Failed to get update status:", snapshotResult.reason);
       }
     };
     init().catch(console.error);

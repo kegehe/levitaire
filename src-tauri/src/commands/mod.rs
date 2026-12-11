@@ -19,8 +19,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TRANSPARENT,
 };
 
-use crate::automation::SelectionInfo;
-
 use crate::clipboard::ClipboardManager;
 
 use crate::config::ConfigManager;

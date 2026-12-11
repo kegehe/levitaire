@@ -382,7 +382,8 @@ fn run_pin_window(app: tauri::AppHandle, params: PinCreateParams) -> Result<(), 
 
         // 消息循环
         let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).into() {
+        // -1 是错误码；BOOL(-1).into() 为 true，会把错误变成 100% CPU 空转。
+        while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
