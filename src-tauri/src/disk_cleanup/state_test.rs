@@ -267,6 +267,80 @@ fn audit_round_trips_entries_and_summaries() {
 }
 
 #[test]
+fn audit_query_pages_and_filters_in_the_backend() {
+    let job_id = format!("8{}", audit::new_job_id());
+    {
+        let mut writer =
+            audit::AuditWriter::begin(&job_id, &["bulk".to_string()]).expect("建审计日志失败");
+        let report = scan::RuleReport {
+            rule_id: "bulk".into(),
+            rule_name: "批量规则".into(),
+            tier: rules::Tier::L1,
+            group: rules::Group::Cache,
+            status: scan::RuleStatus::Ok,
+            target_display: r"Q:\bulk".into(),
+            files: 250,
+            dirs: 1,
+            bytes_deleted: 0,
+            quarantined: 0,
+            bytes_quarantined: 0,
+            skipped_in_use: 0,
+            skipped_too_recent: 0,
+            readonly_skipped: 0,
+            reparse_skipped: 0,
+            vanished: 0,
+            bytes_vanished: 0,
+            failures: 0,
+            sample_paths: vec![],
+            error: None,
+        };
+        let records: Vec<delete::DeleteRecord> = (0..250)
+            .map(|i| delete::DeleteRecord {
+                action: delete::Action::Deleted,
+                path: format!(r"Q:\bulk\record-{i:03}.tmp"),
+                bytes: 1,
+                reason: None,
+            })
+            .collect();
+        writer.write_rule(&report, &records).expect("写明细失败");
+        writer
+            .finish(&scan::JobTotals::default(), std::slice::from_ref(&report))
+            .expect("写汇总失败");
+    }
+
+    // 第一页只返回 limit 条，但总数如实给出（250 条记录 + 1 条规则汇总）
+    let first = audit::query_job(&job_id, None, 0, 200).expect("查询失败");
+    assert_eq!(first.total_entries, 251);
+    assert_eq!(first.matched_entries, 251);
+    assert_eq!(first.entries.len(), 200);
+    assert!(matches!(
+        &first.entries[0],
+        audit::AuditLine::Entry { path, .. } if path == r"Q:\bulk\record-000.tmp"
+    ));
+
+    // 第二页接着往后
+    let second = audit::query_job(&job_id, None, 200, 200).expect("查询失败");
+    assert_eq!(second.entries.len(), 51);
+
+    // 筛选在后端完成，能命中靠后的记录且不区分大小写
+    let filtered = audit::query_job(&job_id, Some("RECORD-249"), 0, 200).expect("筛选失败");
+    assert_eq!(filtered.total_entries, 251);
+    assert_eq!(filtered.matched_entries, 1);
+    assert!(matches!(
+        &filtered.entries[0],
+        audit::AuditLine::Entry { path, .. } if path == r"Q:\bulk\record-249.tmp"
+    ));
+
+    // 按规则 id 筛选
+    let by_rule = audit::query_job(&job_id, Some("bulk"), 0, 200).expect("筛选失败");
+    assert_eq!(by_rule.matched_entries, 251);
+
+    assert!(audit::query_job("../../config", None, 0, 10).is_err());
+
+    let _ = std::fs::remove_file(audit::job_path(&job_id).unwrap());
+}
+
+#[test]
 fn new_job_ids_are_unique_and_sortable() {
     let mut ids: Vec<String> = (0..16).map(|_| audit::new_job_id()).collect();
     let unsorted = ids.clone();

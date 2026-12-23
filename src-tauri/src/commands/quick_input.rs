@@ -121,8 +121,13 @@ pub fn set_quick_input_history_limit(
             crate::quick_input::HISTORY_MAX
         ));
     }
+    let previous = config.get_quick_input_history_limit()?;
     config.update_quick_input_history_limit(limit)?;
-    crate::quick_input::set_history_limit(limit);
+    if let Err(error) = crate::quick_input::set_history_limit(limit) {
+        // 运行时状态未变，配置也要回滚，避免界面回滚后配置与后端状态不一致
+        let _ = config.update_quick_input_history_limit(previous);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -137,8 +142,12 @@ pub fn set_quick_input_history_enabled(
     enabled: bool,
     config: State<'_, ConfigManager>,
 ) -> Result<(), String> {
+    let previous = config.get_quick_input_history_enabled()?;
     config.update_quick_input_history_enabled(enabled)?;
-    crate::quick_input::set_history_enabled(enabled);
+    if let Err(error) = crate::quick_input::set_history_enabled(enabled) {
+        let _ = config.update_quick_input_history_enabled(previous);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -295,15 +304,14 @@ pub fn get_quick_input_history_notice() -> Option<String> {
 
 #[tauri::command]
 pub fn clear_quick_input_history() -> Result<(), String> {
-    crate::quick_input::clear_history();
-    Ok(())
+    crate::quick_input::clear_history()
 }
 
 /// 删除单条剪贴板历史记录（按文本精确匹配；同文本的重复/收藏记录一并清除）。
 /// 供设置页「快速输入 → 剪贴板历史」单条删除使用，弥补只能整批清空的不足。
 #[tauri::command]
 pub fn remove_quick_input_history_item(text: String) -> Result<(), String> {
-    crate::quick_input::remove_history_item(&text);
+    crate::quick_input::remove_history_item(&text)?;
     Ok(())
 }
 

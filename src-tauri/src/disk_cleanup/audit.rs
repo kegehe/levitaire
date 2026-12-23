@@ -18,7 +18,7 @@
 //! 实施时按项目既有目录统一，避免同一份用户数据散在两个根下。
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
@@ -288,29 +288,106 @@ pub fn job_path(job_id: &str) -> Result<PathBuf, String> {
     Ok(audit_dir().join(format!("{job_id}.jsonl")))
 }
 
-/// 读取一次任务的完整明细。`job_id` 已做纯数字校验，不接受任何路径片段。
-pub fn read_job(job_id: &str) -> Result<Vec<AuditLine>, String> {
-    if !is_valid_job_id(job_id) {
-        return Err(format!("非法的任务 id：{job_id}"));
+/// 分页查询的结果。只带展示所需的条目，完整条数单独给出。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditPage {
+    /// 日志里的条目总数（不含表头与汇总行）
+    pub total_entries: usize,
+    /// 按筛选词匹配到的条目总数
+    pub matched_entries: usize,
+    /// 当前页的条目
+    pub entries: Vec<AuditLine>,
+}
+
+/// 单页上限：前端只需要前几百条，不让人把整份日志塞进一次 IPC。
+pub const PAGE_LIMIT_MAX: usize = 1000;
+
+/// 解析一行日志。空行返回 `None`；损坏行转成可见的失败条目，
+/// 单行损坏（例如断电写了半行）不该让整份日志不可读。
+fn parse_audit_line(index: usize, line: &str) -> Option<AuditLine> {
+    if line.trim().is_empty() {
+        return None;
     }
-    let path = audit_dir().join(format!("{job_id}.jsonl"));
-    let text = fs::read_to_string(&path).map_err(|e| format!("读取审计日志失败：{e}"))?;
-    let mut out = Vec::new();
-    for (index, line) in text.lines().enumerate() {
-        if line.trim().is_empty() {
+    Some(match serde_json::from_str::<AuditLine>(line) {
+        Ok(parsed) => parsed,
+        Err(e) => AuditLine::Entry {
+            ts: String::new(),
+            rule_id: format!("line-{}", index + 1),
+            action: Action::Failed,
+            path: format!("<无法解析的日志行：{e}>"),
+            bytes: 0,
+            reason: None,
+        },
+    })
+}
+
+/// 按需读取一次任务的明细：后台流式逐行筛选，只把当前页传回前端。
+///
+/// `job_id` 已做纯数字校验，不接受任何路径片段。筛选词按不区分大小写匹配
+/// 路径或规则 id；空筛选返回全部条目。即便只要一页，也要扫完整份日志才能
+/// 给出完整计数，但内存只保留当前页。
+pub fn query_job(
+    job_id: &str,
+    filter: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<AuditPage, String> {
+    let path = job_path(job_id)?;
+    let file = File::open(&path).map_err(|e| format!("读取审计日志失败：{e}"))?;
+    let reader = BufReader::new(file);
+    let needle = filter
+        .map(|f| f.trim().to_lowercase())
+        .filter(|f| !f.is_empty());
+    let limit = limit.min(PAGE_LIMIT_MAX);
+
+    let mut total_entries = 0usize;
+    let mut matched_entries = 0usize;
+    let mut entries = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| format!("读取审计日志失败：{e}"))?;
+        let Some(parsed) = parse_audit_line(index, &line) else {
             continue;
+        };
+        let AuditLine::Entry {
+            rule_id,
+            path: entry_path,
+            ..
+        } = &parsed
+        else {
+            continue;
+        };
+        total_entries += 1;
+        if let Some(needle) = needle.as_deref() {
+            if !entry_path.to_lowercase().contains(needle)
+                && !rule_id.to_lowercase().contains(needle)
+            {
+                continue;
+            }
         }
-        match serde_json::from_str::<AuditLine>(line) {
-            Ok(parsed) => out.push(parsed),
-            // 单行损坏（例如断电写了半行）不该让整份日志不可读
-            Err(e) => out.push(AuditLine::Entry {
-                ts: String::new(),
-                rule_id: format!("line-{}", index + 1),
-                action: Action::Failed,
-                path: format!("<无法解析的日志行：{e}>"),
-                bytes: 0,
-                reason: None,
-            }),
+        matched_entries += 1;
+        if matched_entries > offset && entries.len() < limit {
+            entries.push(parsed);
+        }
+    }
+    Ok(AuditPage {
+        total_entries,
+        matched_entries,
+        entries,
+    })
+}
+
+/// 读取一次任务的完整明细（测试用）。`job_id` 已做纯数字校验，不接受任何路径片段。
+#[cfg(test)]
+pub fn read_job(job_id: &str) -> Result<Vec<AuditLine>, String> {
+    let path = job_path(job_id)?;
+    let file = File::open(&path).map_err(|e| format!("读取审计日志失败：{e}"))?;
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        let line = line.map_err(|e| format!("读取审计日志失败：{e}"))?;
+        if let Some(parsed) = parse_audit_line(index, &line) {
+            out.push(parsed);
         }
     }
     Ok(out)

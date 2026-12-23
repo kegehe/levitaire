@@ -67,11 +67,16 @@ pub async fn call_ai_stream(
         .await;
 
     match result {
-        Ok(_) => {
+        Ok(output) => {
             let _ = app.emit_to(
                 target,
                 "ai-stream",
-                serde_json::json!({ "type": "done", "requestId": request_id, "requestScope": request_scope }),
+                serde_json::json!({
+                    "type": "done",
+                    "truncated": output.truncated,
+                    "requestId": request_id,
+                    "requestScope": request_scope,
+                }),
             );
             Ok(())
         }
@@ -121,9 +126,21 @@ pub fn update_ai_config(
     config_manager: State<'_, ConfigManager>,
 ) -> Result<(), String> {
     crate::utils::logger::log("commands", "更新 AI 配置");
-    // 先更新内存中的 AiService（如果失败可以安全返回错误，不会有不一致状态）
-    ai_service.update_config(new_config.clone())?;
-    // 内存更新成功后再持久化到配置文件
-    config_manager.update_ai_config(new_config)?;
+    // 先持久化，保存失败时不切换运行中的服务，避免选中文字被发往未保存的新地址。
+    // update_ai_config 返回被替换的真实旧值，避免使用提前读取的快照覆盖并发更新。
+    let previous = config_manager.update_ai_config(new_config.clone())?;
+    if let Err(error) = ai_service.update_config(new_config.clone()) {
+        // 运行中的服务未能切换时，也把已落盘的配置回滚到原值，保持两者一致；
+        // 仅当当前配置仍是本次写入的值时才回滚，避免覆盖并发期间的更新。
+        match config_manager.restore_ai_config_if_unchanged(&new_config, previous) {
+            Ok(true) => {}
+            Ok(false) => crate::utils::logger::log("commands", "AI 配置已被并发更新，跳过回滚"),
+            Err(rollback_error) => crate::utils::logger::log(
+                "commands",
+                &format!("AI 配置回滚失败: {}", rollback_error),
+            ),
+        }
+        return Err(error);
+    }
     Ok(())
 }

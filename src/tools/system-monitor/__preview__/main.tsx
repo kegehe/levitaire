@@ -152,6 +152,7 @@ function frameAt(index: number) {
   return {
     timestamp_ms: index * 1000,
     interval_ms: 1000,
+    elapsed_ms: 1000,
     uptime_secs: 3 * 86400 + 7 * 3600 + 42 * 60,
     cpu_usage_total: CPU[index],
     cpu_usage_per_core: Array.from({ length: 8 }, (_, core) => CPU[index] * (1 - core * 0.03)),

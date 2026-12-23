@@ -10,6 +10,8 @@
  * 尺寸是"打开窗口时先画一帧"的依据，抄成两份会让窗口先按错的尺寸闪一下。
  */
 
+import { formatBytes as formatByteCount } from "../utils/formatBytes";
+
 /** 清理面板的初始窗口尺寸。
  *  高度按「三格统计头 + 4~5 条清理项 + 三个折叠行 + 底栏」的自然高度取值（实测 ≈410），
  *  留一档余量；规则更多时中段滚动兜底（`SystemCleanerTool.layout.test.ts` 承重约定）。 */
@@ -113,15 +115,9 @@ export const DEFAULT_QUARANTINE_RETENTION_DAYS = 7;
  * 调用方不得把它呈现为承诺（§17 验收第 14 条）。
  */
 export function formatBytes(bytes: number): string {
+  // 0 / 非法值在清理页表示「没有数据」，与"确实是 0 字节"必须可区分，故先单独判空。
   if (!Number.isFinite(bytes) || bytes <= 0) return "——";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let value = bytes;
-  let index = 0;
-  while (value >= 1024 && index < units.length - 1) {
-    value /= 1024;
-    index += 1;
-  }
-  return `${value >= 100 || index === 0 ? Math.round(value) : value.toFixed(1)} ${units[index]}`;
+  return formatByteCount(bytes);
 }
 
 // ── 占用发现 ────────────────────────────────────────────────────────────

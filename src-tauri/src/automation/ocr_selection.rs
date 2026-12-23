@@ -340,10 +340,20 @@ pub fn recognize_bgra(
 mod tests {
     use super::*;
 
+    /// 拖选坐标存在进程级全局状态里，并发执行会相互覆盖，串行化这些测试。
+    static DRAG_RECT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_drag_rect_test() -> std::sync::MutexGuard<'static, ()> {
+        DRAG_RECT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     // ─── 拖选坐标管理 ────────────────────────────────────────────
 
     #[test]
     fn test_drag_rect_set_and_read() {
+        let _guard = lock_drag_rect_test();
         set_last_drag_rect(0, 0, 100, 100);
         let (x1, y1, x2, y2) = get_last_drag_rect();
         assert_eq!(x1, 0);
@@ -354,6 +364,7 @@ mod tests {
 
     #[test]
     fn test_drag_rect_overwrite() {
+        let _guard = lock_drag_rect_test();
         set_last_drag_rect(10, 20, 30, 40);
         set_last_drag_rect(50, 60, 70, 80);
         let (x1, y1, x2, y2) = get_last_drag_rect();
@@ -365,6 +376,7 @@ mod tests {
 
     #[test]
     fn test_drag_rect_negative_coords() {
+        let _guard = lock_drag_rect_test();
         set_last_drag_rect(-100, -200, 300, 400);
         let (x1, y1, x2, y2) = get_last_drag_rect();
         assert_eq!(x1, -100);
@@ -375,6 +387,7 @@ mod tests {
 
     #[test]
     fn test_drag_rect_same_point() {
+        let _guard = lock_drag_rect_test();
         set_last_drag_rect(42, 42, 42, 42);
         let (x1, y1, x2, y2) = get_last_drag_rect();
         assert_eq!(x1, 42);
@@ -387,6 +400,7 @@ mod tests {
 
     #[test]
     fn test_ocr_region_normal() {
+        let _guard = lock_drag_rect_test();
         set_last_drag_rect(100, 200, 300, 400);
         let (x1, y1, x2, y2) = get_last_drag_rect();
         let left = x1.min(x2);
@@ -401,6 +415,7 @@ mod tests {
 
     #[test]
     fn test_ocr_region_swapped() {
+        let _guard = lock_drag_rect_test();
         // 从右下往左上拖拽 → x2 < x1
         set_last_drag_rect(300, 400, 100, 200);
         let (x1, y1, x2, y2) = get_last_drag_rect();
@@ -416,6 +431,7 @@ mod tests {
 
     #[test]
     fn test_ocr_region_zero_size() {
+        let _guard = lock_drag_rect_test();
         set_last_drag_rect(50, 50, 50, 50);
         let (x1, y1, x2, y2) = get_last_drag_rect();
         let width = (x2 - x1).unsigned_abs();
@@ -427,6 +443,7 @@ mod tests {
 
     #[test]
     fn test_ocr_region_negative_coords() {
+        let _guard = lock_drag_rect_test();
         set_last_drag_rect(-50, -50, 50, 50);
         let (x1, y1, x2, y2) = get_last_drag_rect();
         let left = x1.min(x2);

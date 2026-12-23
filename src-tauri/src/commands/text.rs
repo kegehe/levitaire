@@ -1,9 +1,25 @@
 use super::*;
 
-/// 通过恢复原始窗口焦点 + 模拟 Ctrl+C 来复制选区内容
-/// 这样可以保留富文本、图片等完整格式
+/// 复制选区内容：原生选区通过恢复焦点 + 模拟 Ctrl+C 复制，保留富文本、图片等完整格式；
+/// OCR 识别结果来自屏幕，原应用并无对应选区（模拟 Ctrl+C 可能复制不到任何内容，
+/// 甚至覆盖成别处的文本），直接把识别文本写入剪贴板。
 #[tauri::command]
-pub async fn copy_selection() -> Result<(), String> {
+pub async fn copy_selection(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(ctx) = crate::automation::get_stored_selection_context() {
+        if ctx.method == crate::automation::SelectionMethod::Ocr {
+            crate::utils::logger::log(
+                "commands",
+                "copy_selection: OCR result, write recognized text to clipboard",
+            );
+            if ctx.text.is_empty() {
+                return Err("没有可复制的识别文本".to_string());
+            }
+            return app
+                .state::<ClipboardManager>()
+                .copy(&ctx.text)
+                .map_err(|e| format!("写入剪贴板失败: {}", e));
+        }
+    }
     crate::utils::logger::log("commands", "copy_selection called (simulate Ctrl+C)");
     tokio::task::spawn_blocking(crate::automation::copy_selection_via_simulation)
         .await

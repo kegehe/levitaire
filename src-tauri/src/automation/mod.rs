@@ -207,7 +207,8 @@ pub fn get_current_selection() -> Result<Option<SelectionInfo>, Box<dyn std::err
 }
 
 /// 通过恢复焦点 + 模拟 Ctrl+C 复制选区内容
-/// 适用于所有选区类型（UIA/Win32/Clipboard/Ocr），保留富文本和图片格式
+/// 适用于有原生选区的 UIA/Win32/Clipboard，保留富文本和图片格式
+/// （OCR 选区没有原生选区，由 `copy_selection` 命令直接把识别文本写入剪贴板）
 pub fn copy_selection_via_simulation() -> Result<(), String> {
     let ctx = get_stored_selection_context().ok_or("没有暂存的选区上下文，请重新选中文本")?;
 

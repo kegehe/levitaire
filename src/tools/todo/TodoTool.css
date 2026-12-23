@@ -60,7 +60,7 @@
 .todo-item.is-dragging { opacity: 0.45; }
 .todo-item.is-drag-over-before > .todo-item-row { box-shadow: inset 0 2px 0 var(--color-accent); }
 .todo-item.is-drag-over-after > .todo-item-row { box-shadow: inset 0 -2px 0 var(--color-accent); }
-.todo-item-details { width: auto; min-width: 0; box-sizing: border-box; margin: 0 var(--todo-row-inset) 7px calc(var(--todo-row-inset) + var(--todo-check-size) + var(--todo-item-gap)); padding: 7px; border: 1px solid var(--color-border); border-radius: 6px; color: var(--color-fg-muted); background: var(--color-bg-sunken); font-size: 10px; line-height: 1.45; animation: todo-details-enter 150ms ease-out both; }
+.todo-item-details { width: auto; min-width: 0; box-sizing: border-box; margin: 0 var(--todo-row-inset) 7px calc(var(--todo-row-inset) + var(--todo-check-size) + var(--todo-item-gap)); padding: 7px; border: 1px solid var(--color-border); border-radius: 6px; color: var(--color-fg-muted); background: var(--color-bg-sunken); font-size: 10px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; animation: todo-details-enter 150ms ease-out both; }
 .todo-edit-fields { display: grid; gap: 5px; padding: 7px; }
 .todo-edit-fields input, .todo-edit-fields select { min-width: 0; box-sizing: border-box; padding: 4px; border: 1px solid var(--color-border); border-radius: 4px; color: var(--color-fg); background: var(--color-bg-sunken); font: inherit; }
 .todo-edit-fields textarea { min-height: 38px; resize: vertical; box-sizing: border-box; padding: 4px; border: 1px solid var(--color-border); border-radius: 4px; color: var(--color-fg); background: var(--color-bg-sunken); font: inherit; }

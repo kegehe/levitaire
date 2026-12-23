@@ -433,6 +433,28 @@ describe("ToolPalette", () => {
     expect(textSection.querySelector('[data-tool-id="screenshot"]')).toBeNull();
   });
 
+  it("每个工具开关的可访问名称都带工具名，且不嵌套在卡片按钮内", async () => {
+    const { container, getAllByRole } = render(<ToolPalette />);
+    await act(flush);
+
+    const switches = getAllByRole("switch");
+    expect(switches).toHaveLength(FLOATING_TOOLS.length);
+    for (const tool of FLOATING_TOOLS) {
+      const card = container.querySelector<HTMLElement>(`[data-tool-id="${tool.id}"]`)!;
+      const toggle = card.querySelector<HTMLElement>('[role="switch"]')!;
+      const enabled = card.classList.contains("is-enabled");
+      expect(toggle.getAttribute("aria-label")).toBe(`${enabled ? "禁用" : "启用"} ${tool.name}`);
+      // 开关不能嵌在另一个可交互元素里（原先是卡片 role=button 内套 switch）
+      expect(toggle.parentElement!.closest('[role="button"], button')).toBeNull();
+      // 卡片本身不再是键盘/读屏可聚焦的按钮
+      expect(card.getAttribute("role")).toBeNull();
+      expect(card.getAttribute("tabindex")).toBeNull();
+    }
+
+    const names = switches.map((node) => node.getAttribute("aria-label"));
+    expect(new Set(names).size).toBe(FLOATING_TOOLS.length);
+  });
+
   it("色差实现与参考值一致（下面那条色差守卫的前提）", () => {
     // Sharma 等《The CIEDE2000 Color-Difference Formula》附录的参考数据，含色相跨 0°/360°
     // 与近中性色这些最容易写错的算例。公式本身若被改坏（比如恒返回大值），色差守卫会静默

@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
-use chrono::{DateTime, Datelike, Duration as ChronoDuration, Utc, Weekday};
+use chrono::{
+    DateTime, Datelike, Duration as ChronoDuration, Local, LocalResult, NaiveDateTime, Offset,
+    TimeZone, Utc, Weekday,
+};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
@@ -90,6 +93,17 @@ pub struct TodoItem {
     pub deleted_at: Option<String>,
     #[serde(default)]
     pub repeat_rule: TodoRepeatRule,
+    /// 生成这条后续实例的源任务 id。用于取消完成后再次完成时识别已有后续实例，
+    /// 避免重复生成（已有实例的编辑内容也得以保留）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_parent_id: Option<String>,
+    /// 重复系列首次排期时的截止时间锚点（原始钟面时间）。日程落入夏令时空档时
+    /// due_at 会被顺延一次，后续排期仍以该锚点计算，不会永久偏移。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_due_anchor: Option<String>,
+    /// 重复系列首次排期时的提醒时间锚点（含义同 repeat_due_anchor）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_remind_anchor: Option<String>,
     pub status: TodoStatus,
     pub due_at: Option<String>,
     pub remind_at: Option<String>,
@@ -492,6 +506,9 @@ impl TodoStore {
             list_id,
             deleted_at: None,
             repeat_rule: input.repeat_rule,
+            repeat_parent_id: None,
+            repeat_due_anchor: None,
+            repeat_remind_anchor: None,
             status: TodoStatus::Active,
             due_at: input.due_at,
             remind_at: input.remind_at,
@@ -536,12 +553,26 @@ impl TodoStore {
         }
         if let Some(repeat_rule) = input.repeat_rule {
             item.repeat_rule = repeat_rule;
+            if repeat_rule == TodoRepeatRule::None {
+                item.repeat_due_anchor = None;
+                item.repeat_remind_anchor = None;
+            }
         }
         if let Some(due_at) = input.due_at {
-            item.due_at = parse_datetime_value(due_at)?;
+            let next_due_at = parse_datetime_value(due_at)?;
+            // 只有截止时间确实变化才重置钟面锚点：前端保存其他字段时也会回传
+            // 当前截止时间，不能因此丢掉原始锚点。
+            if !same_instant(item.due_at.as_deref(), next_due_at.as_deref()) {
+                item.repeat_due_anchor = None;
+            }
+            item.due_at = next_due_at;
         }
         if let Some(remind_at) = input.remind_at {
-            item.remind_at = parse_datetime_value(remind_at)?;
+            let next_remind_at = parse_datetime_value(remind_at)?;
+            if !same_instant(item.remind_at.as_deref(), next_remind_at.as_deref()) {
+                item.repeat_remind_anchor = None;
+            }
+            item.remind_at = next_remind_at;
             item.reminder_fired_at = None;
         }
         item.updated_at = Utc::now().to_rfc3339();
@@ -583,27 +614,51 @@ impl TodoStore {
             (result, repeat)
         };
         if let Some(mut next) = repeat {
-            let now = Utc::now();
-            next.id = format!(
-                "todo-{}-{}",
-                now.timestamp_millis(),
-                self.next_id.fetch_add(1, Ordering::Relaxed)
-            );
-            next.status = TodoStatus::Active;
-            next.completed_at = None;
-            next.reminder_fired_at = None;
-            next.created_at = now.to_rfc3339();
-            next.updated_at = next.created_at.clone();
-            next.due_at = next_due(next.due_at.as_deref(), next.repeat_rule, now);
-            next.remind_at = next_due(next.remind_at.as_deref(), next.repeat_rule, now);
-            next.sort_order = data
-                .items
-                .iter()
-                .map(|candidate| candidate.sort_order)
-                .max()
-                .unwrap_or(0)
-                + 1;
-            data.items.push(next);
+            // 同一源任务已有未删除的后续实例（例如取消完成后再次完成）时不再重复生成，
+            // 保留现有实例及其编辑内容。
+            let already_spawned = data.items.iter().any(|candidate| {
+                candidate.id != id
+                    && candidate.deleted_at.is_none()
+                    && candidate.repeat_parent_id.as_deref() == Some(id)
+            });
+            if !already_spawned {
+                let now = Utc::now();
+                next.id = format!(
+                    "todo-{}-{}",
+                    now.timestamp_millis(),
+                    self.next_id.fetch_add(1, Ordering::Relaxed)
+                );
+                next.repeat_parent_id = Some(id.to_string());
+                next.status = TodoStatus::Active;
+                next.completed_at = None;
+                next.reminder_fired_at = None;
+                next.created_at = now.to_rfc3339();
+                next.updated_at = next.created_at.clone();
+                let (next_due_at, due_anchor) = next_due_with_anchor(
+                    next.repeat_due_anchor.as_deref(),
+                    next.due_at.as_deref(),
+                    next.repeat_rule,
+                    now,
+                );
+                next.due_at = next_due_at;
+                next.repeat_due_anchor = due_anchor;
+                let (next_remind_at, remind_anchor) = next_due_with_anchor(
+                    next.repeat_remind_anchor.as_deref(),
+                    next.remind_at.as_deref(),
+                    next.repeat_rule,
+                    now,
+                );
+                next.remind_at = next_remind_at;
+                next.repeat_remind_anchor = remind_anchor;
+                next.sort_order = data
+                    .items
+                    .iter()
+                    .map(|candidate| candidate.sort_order)
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                data.items.push(next);
+            }
         }
         self.save_with_rollback(&mut data, previous)?;
         Ok(result)
@@ -625,6 +680,8 @@ impl TodoStore {
         }
         let now = Utc::now();
         item.remind_at = Some((now + chrono::Duration::minutes(i64::from(minutes))).to_rfc3339());
+        // 用户主动改了提醒时间：以新时间作为重复提醒的钟面锚点
+        item.repeat_remind_anchor = None;
         item.reminder_fired_at = None;
         item.updated_at = now.to_rfc3339();
         let result = item.clone();
@@ -981,43 +1038,119 @@ fn normalize_list_ref(value: &str, lists: &[TodoList]) -> Result<String, String>
     Err("List does not exist".to_string())
 }
 
+/// 把本地钟面时间解析为 UTC 时间点。
+/// 夏令时回拨的重复时刻取较早一次；春季跳过的空档按实际空档长度顺延到跳变后
+/// 同一钟面偏移的有效时刻（30 分钟空档顺延 30 分钟，24 小时跳日顺延 24 小时）。
+fn resolve_local_time<Tz: TimeZone>(naive: NaiveDateTime, tz: &Tz) -> DateTime<Utc> {
+    let resolve = |value: NaiveDateTime| match tz.from_local_datetime(&value) {
+        LocalResult::Single(value) => Some(value),
+        LocalResult::Ambiguous(value, _) => Some(value),
+        LocalResult::None => None,
+    };
+    if let Some(value) = resolve(naive) {
+        return value.with_timezone(&Utc);
+    }
+    // 取空档前后各一天的有效偏移差作为空档长度。
+    let offset_at = |days: i64| -> Option<i64> {
+        resolve(naive + ChronoDuration::days(days))
+            .map(|value| i64::from(value.offset().fix().local_minus_utc()))
+    };
+    let gap_seconds = match (offset_at(-1), offset_at(1)) {
+        (Some(before), Some(after)) if after > before => after - before,
+        _ => 3600,
+    };
+    let mut candidate = naive + ChronoDuration::seconds(gap_seconds);
+    // 极端时区规则下空档可能不止一段，继续顺延直到落到有效本地时间。
+    while resolve(candidate).is_none() {
+        candidate += ChronoDuration::seconds(gap_seconds.max(60));
+    }
+    resolve(candidate)
+        .expect("forward-shifted local time must resolve")
+        .with_timezone(&Utc)
+}
+
+#[cfg(test)]
 fn next_due(value: Option<&str>, rule: TodoRepeatRule, now: DateTime<Utc>) -> Option<String> {
+    next_due_in(&Local, value, rule, now)
+}
+
+/// 计算下一次排期，并返回应保留/建立的原始钟面锚点。
+/// 有锚点时始终从锚点推算，避免夏令时空档顺延后的时间被持久化为新锚点造成永久偏移。
+fn next_due_with_anchor(
+    anchor: Option<&str>,
+    current: Option<&str>,
+    rule: TodoRepeatRule,
+    now: DateTime<Utc>,
+) -> (Option<String>, Option<String>) {
+    next_due_in_with_anchor(&Local, anchor, current, rule, now)
+}
+
+fn next_due_in_with_anchor<Tz: TimeZone>(
+    tz: &Tz,
+    anchor: Option<&str>,
+    current: Option<&str>,
+    rule: TodoRepeatRule,
+    now: DateTime<Utc>,
+) -> (Option<String>, Option<String>) {
+    let Some(current) = current else {
+        return (None, None);
+    };
+    if rule == TodoRepeatRule::None {
+        return (Some(current.to_string()), None);
+    }
+    let anchor = anchor.unwrap_or(current);
+    (
+        next_due_in(tz, Some(anchor), rule, now),
+        Some(anchor.to_string()),
+    )
+}
+
+fn next_due_in<Tz: TimeZone>(
+    tz: &Tz,
+    value: Option<&str>,
+    rule: TodoRepeatRule,
+    now: DateTime<Utc>,
+) -> Option<String> {
     let Some(value) = value else {
         return None;
     };
+    if rule == TodoRepeatRule::None {
+        return Some(value.to_string());
+    }
     let base = DateTime::parse_from_rfc3339(value)
         .ok()
         .map(|date| date.with_timezone(&Utc))
         .unwrap_or(now);
-    let mut next = match rule {
-        TodoRepeatRule::None => return Some(value.to_string()),
-        TodoRepeatRule::Daily => base + ChronoDuration::days(1),
-        TodoRepeatRule::Weekly => base + ChronoDuration::weeks(1),
-        TodoRepeatRule::Workdays => {
-            let mut candidate = base + ChronoDuration::days(1);
-            while matches!(candidate.weekday(), Weekday::Sat | Weekday::Sun) {
-                candidate += ChronoDuration::days(1);
-            }
-            candidate
-        }
+    // 以基准时刻的本地钟面时间为锚点按天偏移，逐次解析：这样即使某一次
+    // 落进夏令时空档被顺延，下一次仍回到原钟面时间，不会永久偏移一小时。
+    let base_local = base.with_timezone(tz).naive_local();
+    let date_at = |days: i64| base_local + ChronoDuration::days(days);
+    let is_weekend = |days: i64| {
+        matches!(
+            date_at(days).weekday(),
+            Weekday::Sat | Weekday::Sun
+        )
     };
-    match rule {
-        TodoRepeatRule::Daily => {
-            while next <= now {
-                next += ChronoDuration::days(1);
-            }
+    let at = |days: i64| resolve_local_time(date_at(days), tz);
+    let some_weekday_after = |mut days: i64| {
+        while is_weekend(days) {
+            days += 1;
         }
-        TodoRepeatRule::Weekly => {
-            while next <= now {
-                next += ChronoDuration::weeks(1);
-            }
+        days
+    };
+    let (mut offset, step_days) = match rule {
+        TodoRepeatRule::Daily => (1, 1),
+        TodoRepeatRule::Weekly => (7, 7),
+        TodoRepeatRule::Workdays => (some_weekday_after(1), 1),
+        TodoRepeatRule::None => unreachable!(),
+    };
+    let mut next = at(offset);
+    while next <= now {
+        offset += step_days;
+        if rule == TodoRepeatRule::Workdays {
+            offset = some_weekday_after(offset);
         }
-        TodoRepeatRule::Workdays => {
-            while next <= now || matches!(next.weekday(), Weekday::Sat | Weekday::Sun) {
-                next += ChronoDuration::days(1);
-            }
-        }
-        TodoRepeatRule::None => {}
+        next = at(offset);
     }
     Some(next.to_rfc3339())
 }
@@ -1054,6 +1187,23 @@ fn validate_datetime(value: &Option<String>) -> Result<(), String> {
             .map_err(|_| "日期必须使用 ISO 8601 格式".to_string())?;
     }
     Ok(())
+}
+
+/// 两个可空时间字符串是否表示同一时刻（解析失败时退化为字符串比较）。
+fn same_instant(a: Option<&str>, b: Option<&str>) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (Some(a), Some(b)) => match (
+            DateTime::parse_from_rfc3339(a),
+            DateTime::parse_from_rfc3339(b),
+        ) {
+            (Ok(a), Ok(b)) => a.with_timezone(&Utc) == b.with_timezone(&Utc),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn parse_datetime_value(value: Option<serde_json::Value>) -> Result<Option<String>, String> {
@@ -1183,6 +1333,9 @@ mod tests {
             list_id: String::new(),
             deleted_at: None,
             repeat_rule: TodoRepeatRule::None,
+            repeat_parent_id: None,
+            repeat_due_anchor: None,
+            repeat_remind_anchor: None,
             status: TodoStatus::Active,
             due_at: None,
             remind_at: None,
@@ -1343,6 +1496,46 @@ mod tests {
     }
 
     #[test]
+    fn uncomplete_then_complete_again_does_not_duplicate_repeating_task() {
+        let mut item = test_item("repeat", 1);
+        item.repeat_rule = TodoRepeatRule::Daily;
+        let (store, path) = test_store(vec![item]);
+        store.set_completed("repeat", true).unwrap();
+        let next_after_first = store
+            .list(true, None)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| candidate.id != "repeat")
+            .expect("首次完成应生成后续任务");
+        // 用户编辑了已生成的后续任务。
+        let edited = store
+            .update(
+                &next_after_first.id,
+                UpdateTodoInput {
+                    title: Some("改过标题".to_string()),
+                    notes: Some("改过备注".to_string()),
+                    ..UpdateTodoInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(edited.title, "改过标题");
+
+        store.set_completed("repeat", false).unwrap();
+        store.set_completed("repeat", true).unwrap();
+
+        let items = store.list(true, None).unwrap();
+        assert_eq!(items.len(), 2, "取消完成后再完成不应生成重复后续任务");
+        let kept = items
+            .iter()
+            .find(|candidate| candidate.id == next_after_first.id)
+            .expect("应保留原有后续任务");
+        assert_eq!(kept.title, "改过标题");
+        assert_eq!(kept.notes, "改过备注");
+        assert_eq!(kept.repeat_parent_id.as_deref(), Some("repeat"));
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
     fn completing_a_repeating_task_is_idempotent() {
         let mut item = test_item("repeat", 1);
         item.repeat_rule = TodoRepeatRule::Daily;
@@ -1370,6 +1563,206 @@ mod tests {
                     > now
             );
         }
+    }
+
+    /// 固定 -5/-4 且 2026-03-08 02:00→03:00 跳变的测试时区（无 chrono-tz 依赖）。
+    #[derive(Clone, Debug)]
+    struct TestDstTz;
+
+    #[derive(Clone, Copy, Debug)]
+    struct TestDstOffset(i32);
+
+    impl chrono::Offset for TestDstOffset {
+        fn fix(&self) -> chrono::FixedOffset {
+            chrono::FixedOffset::east_opt(self.0).unwrap()
+        }
+    }
+
+    impl TimeZone for TestDstTz {
+        type Offset = TestDstOffset;
+
+        fn from_offset(_offset: &Self::Offset) -> Self {
+            TestDstTz
+        }
+
+        fn offset_from_local_date(&self, local: &chrono::NaiveDate) -> LocalResult<Self::Offset> {
+            self.offset_from_local_datetime(&local.and_hms_opt(12, 0, 0).unwrap())
+        }
+
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
+            let start = chrono::NaiveDate::from_ymd_opt(2026, 3, 8)
+                .unwrap()
+                .and_hms_opt(2, 0, 0)
+                .unwrap();
+            let end = chrono::NaiveDate::from_ymd_opt(2026, 3, 8)
+                .unwrap()
+                .and_hms_opt(3, 0, 0)
+                .unwrap();
+            if *local < start {
+                LocalResult::Single(TestDstOffset(-5 * 3600))
+            } else if *local >= end {
+                LocalResult::Single(TestDstOffset(-4 * 3600))
+            } else {
+                LocalResult::None
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &chrono::NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&utc.and_hms_opt(12, 0, 0).unwrap())
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+            let transition = chrono::NaiveDate::from_ymd_opt(2026, 3, 8)
+                .unwrap()
+                .and_hms_opt(7, 0, 0)
+                .unwrap();
+            if *utc >= transition {
+                TestDstOffset(-4 * 3600)
+            } else {
+                TestDstOffset(-5 * 3600)
+            }
+        }
+    }
+
+    #[test]
+    fn resending_same_due_in_update_keeps_repeat_anchor() {
+        let mut item = test_item("repeat", 1);
+        item.repeat_rule = TodoRepeatRule::Daily;
+        item.due_at = Some("2026-03-08T03:30:00-04:00".to_string());
+        item.repeat_due_anchor = Some("2026-03-07T02:30:00-05:00".to_string());
+        let (store, path) = test_store(vec![item]);
+
+        // 前端保存其他字段时也会回传当前 dueAt（同一时刻）：锚点不能丢
+        let kept = store
+            .update(
+                "repeat",
+                UpdateTodoInput {
+                    title: Some("新标题".to_string()),
+                    due_at: Some(Some(serde_json::Value::String(
+                        "2026-03-08T07:30:00Z".to_string(),
+                    ))),
+                    ..UpdateTodoInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            kept.repeat_due_anchor.as_deref(),
+            Some("2026-03-07T02:30:00-05:00")
+        );
+
+        // 真正改了截止时间才重置锚点
+        let changed = store
+            .update(
+                "repeat",
+                UpdateTodoInput {
+                    due_at: Some(Some(serde_json::Value::String(
+                        "2026-03-08T09:00:00Z".to_string(),
+                    ))),
+                    ..UpdateTodoInput::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(changed.repeat_due_anchor, None);
+        let _ = fs::remove_file(path);
+    }
+
+    #[test]
+    fn dst_gap_shifts_once_and_anchor_returns_to_original_wall_clock() {
+        let anchor = "2026-03-07T02:30:00-05:00";
+        let now1 = DateTime::parse_from_rfc3339("2026-03-08T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        // 3 月 8 日 02:30 落在 1 小时空档里：顺延到 03:30（UTC-4）= 07:30Z
+        let (next1, anchor_out) =
+            next_due_in_with_anchor(&TestDstTz, None, Some(anchor), TodoRepeatRule::Daily, now1);
+        let next1 = next1.unwrap();
+        assert_eq!(anchor_out.as_deref(), Some(anchor));
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&next1)
+                .unwrap()
+                .with_timezone(&Utc),
+            DateTime::parse_from_rfc3339("2026-03-08T07:30:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+
+        // 下一次仍以原始锚点计算：回到本地钟面 02:30（不再永久偏移成 03:30）
+        let now2 = DateTime::parse_from_rfc3339("2026-03-09T03:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let (next2, _) = next_due_in_with_anchor(
+            &TestDstTz,
+            anchor_out.as_deref(),
+            Some(next1.as_str()),
+            TodoRepeatRule::Daily,
+            now2,
+        );
+        let next2 = next2.unwrap();
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&next2)
+                .unwrap()
+                .with_timezone(&Utc),
+            DateTime::parse_from_rfc3339("2026-03-09T06:30:00Z")
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&next2)
+                .unwrap()
+                .with_timezone(&TestDstTz)
+                .time(),
+            chrono::NaiveTime::from_hms_opt(2, 30, 0).unwrap()
+        );
+    }
+
+    #[test]
+    fn workday_repeat_uses_local_weekday_not_utc() {
+        use chrono::{FixedOffset, TimeZone};
+
+        let beijing = FixedOffset::east_opt(8 * 3600).unwrap();
+        // 北京时间 2026-08-28（周五）01:00 = UTC 2026-08-27T17:00Z
+        let due = "2026-08-27T17:00:00Z";
+        // 截止前完成
+        let now = beijing
+            .with_ymd_and_hms(2026, 8, 27, 23, 0, 0)
+            .unwrap()
+            .with_timezone(&Utc);
+        let next =
+            next_due_in(&beijing, Some(due), TodoRepeatRule::Workdays, now).unwrap();
+        // 应落到北京时间周一 01:00 = UTC 2026-08-30T17:00Z
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&next)
+                .unwrap()
+                .with_timezone(&Utc),
+            beijing
+                .with_ymd_and_hms(2026, 8, 31, 1, 0, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+
+        // 提醒时间跨 UTC 日期边界：北京时间周五 00:30 = UTC 周四 16:30
+        let remind = "2026-08-27T16:30:00Z";
+        let next_remind =
+            next_due_in(&beijing, Some(remind), TodoRepeatRule::Workdays, now).unwrap();
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&next_remind)
+                .unwrap()
+                .with_timezone(&Utc),
+            beijing
+                .with_ymd_and_hms(2026, 8, 31, 0, 30, 0)
+                .unwrap()
+                .with_timezone(&Utc)
+        );
+
+        // 每日/每周重复保持本地钟面时间，不因时区偏移改变
+        let daily = next_due_in(&beijing, Some(due), TodoRepeatRule::Daily, now).unwrap();
+        assert_eq!(
+            DateTime::parse_from_rfc3339(&daily)
+                .unwrap()
+                .with_timezone(&beijing)
+                .time(),
+            chrono::NaiveTime::from_hms_opt(1, 0, 0).unwrap()
+        );
     }
 
     #[test]

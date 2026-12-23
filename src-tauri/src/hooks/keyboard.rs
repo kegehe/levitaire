@@ -86,6 +86,56 @@ pub fn stop_keyboard_hook() {
     }
 }
 
+/// Handle quick input before the callback performs clipboard and screenshot
+/// state work. Windows silently removes low-level hooks whose callbacks time
+/// out, so this path must stay short and ahead of unrelated processing.
+fn handle_quick_input_trigger(msg: u32) {
+    if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+        if !crate::quick_input::is_trigger_down() {
+            crate::quick_input::set_trigger_down(true);
+            if crate::quick_input::is_hold_mode() {
+                crate::quick_input::reset_hold_release_pending();
+            }
+            if let Some(app) = KB_STATE.app_handle.get() {
+                let app_clone = app.clone();
+                std::thread::spawn(move || {
+                    if crate::quick_input::is_hold_mode() {
+                        if !crate::quick_input::is_active() {
+                            crate::quick_input::begin_wheel(&app_clone);
+                            if crate::quick_input::is_hold_release_pending()
+                                || !crate::quick_input::is_trigger_down()
+                            {
+                                crate::quick_input::request_hold_confirmation(&app_clone);
+                            }
+                        }
+                    } else {
+                        crate::quick_input::toggle_wheel(&app_clone);
+                    }
+                });
+            }
+        }
+    } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+        if crate::quick_input::is_hold_mode() && crate::quick_input::is_trigger_down() {
+            let release_pos = crate::automation::get_mouse_position().unwrap_or(
+                crate::automation::Point {
+                    x: crate::quick_input::state().x,
+                    y: crate::quick_input::state().y,
+                },
+            );
+            crate::quick_input::mark_hold_release_pending(release_pos.x, release_pos.y);
+            if crate::quick_input::is_active() {
+                if let Some(app) = KB_STATE.app_handle.get() {
+                    let app_clone = app.clone();
+                    std::thread::spawn(move || {
+                        crate::quick_input::request_hold_confirmation(&app_clone);
+                    });
+                }
+            }
+        }
+        crate::quick_input::set_trigger_down(false);
+    }
+}
+
 /// 键盘钩子回调
 unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 && KB_STATE.enabled.load(Ordering::SeqCst) {
@@ -102,6 +152,12 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     wparam,
                     lparam,
                 );
+            }
+
+            let trigger_vk = crate::quick_input::trigger_vk();
+            if trigger_vk != 0 && vk_code == trigger_vk as u32 && kb_ref.flags.0 & 0x10 == 0 {
+                handle_quick_input_trigger(msg);
+                return LRESULT(1);
             }
 
             // A full-screen or edge-to-edge recording has no safe location for
@@ -346,6 +402,14 @@ unsafe extern "system" fn keyboard_hook_proc(code: i32, wparam: WPARAM, lparam: 
                     }
                 }
             }
+        }
+
+        // Key-up is outside the key-down block above. Handle it before the
+        // legacy branch below so hold mode also avoids the slow callback path.
+        let trigger_vk = crate::quick_input::trigger_vk();
+        if trigger_vk != 0 && vk_code == trigger_vk as u32 && kb_ref.flags.0 & 0x10 == 0 {
+            handle_quick_input_trigger(msg);
+            return LRESULT(1);
         }
 
         // ── 快速输入转盘：触发键处理（支持两种触发模式）─────────

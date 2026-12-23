@@ -42,7 +42,10 @@ import "./SystemMonitor.css";
 /** 后端 monitor-stats 事件 payload（与 Rust MonitorStats 对应） */
 interface MonitorStats {
   timestamp_ms: number;
+  /** 配置的刷新间隔（毫秒），与 elapsed_ms 对照可看出采集耗时 */
   interval_ms: number;
+  /** 距上次网络采样的真实间隔（毫秒），后端已用它换算网速；仅作核对/调试用 */
+  elapsed_ms: number;
   uptime_secs: number;
   cpu_usage_total: number;
   cpu_usage_per_core: number[];
@@ -129,6 +132,8 @@ interface HistoryRefs {
  *
  * **这是唯一的格式化入口**：四套布局只负责摆位置，不再各算一遍数值 ——
  * 否则「同一台机器在不同样式下显示不同的数字」这类漂移极难发现。
+ *
+ * `capacity` 只交给折线换算横轴（固定时间窗，见 `monitorHistoryLen`），不参与任何数值。
  */
 function buildView(stats: MonitorStats, history: HistoryRefs, capacity: number): MonitorView {
   const memPercent = stats.mem_total > 0 ? (stats.mem_used / stats.mem_total) * 100 : 0;

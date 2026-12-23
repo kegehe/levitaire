@@ -198,6 +198,14 @@
   justify-content: flex-end;
 }
 
+/* 输出触达上限时的显式警告：不能让用户把半截结果当成完整译文替换回原文 */
+.toolbar-preview-warning {
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--color-danger-fg);
+  word-break: break-word;
+}
+
 /* ── QR Code Preview ──────────────────────────────────────── */
 .toolbar-qrcode {
   display: flex;

@@ -36,10 +36,15 @@ export default function PinOcrResult() {
   const [ocrError, setOcrError] = useState("");
   // actionError：翻译/搜索等后续操作的提示（保留文本区，可关闭）
   const [actionError, setActionError] = useState("");
+  // 翻译结果不完整（截断/流中断）：持久提示，不随复制/搜索等操作消失
+  const [incompleteNotice, setIncompleteNotice] = useState(false);
   const [searchEngine, setSearchEngine] = useState<SearchEngineId>(DEFAULT_SEARCH_ENGINE);
   const [translating, setTranslating] = useState(false);
   const translatingRef = useRef(false);
   const textBeforeTranslateRef = useRef("");
+  // 上一次翻译因截断/中断而不完整时保存的原文：再次翻译必须基于原文，
+  // 否则会把半截译文当成输入再翻一遍。
+  const truncatedSourceRef = useRef<string | null>(null);
   // 翻译会话代次：窗口隐藏 / 新 OCR 文本到达时自增。用于让仍卡在配置查询
   // 里的 handleTranslate 提前退出 —— 这类挂起调用不在 cancel() 的管辖范围内。
   const sessionRef = useRef(0);
@@ -66,7 +71,7 @@ export default function PinOcrResult() {
     };
   }, []);
 
-  const { optimize, cancel, isLoading, optimizedText, errorMessage, checkAiConfig } =
+  const { optimize, cancel, isLoading, optimizedText, truncated, errorMessage, checkAiConfig } =
     useAiOptimize();
 
   // 中止翻译：复位本地状态并通知后端取消流式请求。
@@ -74,10 +79,22 @@ export default function PinOcrResult() {
   // 接口额度（文字工具栏关闭时同样会 cancel）。
   const abortTranslation = useCallback(() => {
     sessionRef.current += 1;
-    if (!translatingRef.current) return;
+    const truncatedSource = truncatedSourceRef.current;
+    truncatedSourceRef.current = null;
+    setIncompleteNotice(false);
+    if (!translatingRef.current) {
+      // 翻译已结束的截断译文不能留在文本框里：关闭窗口（隐藏）可能失败，
+      // 或调用方即将展示新内容，此时应退回截断前的原文而不是保留半截译文。
+      if (truncatedSource !== null) {
+        setText(truncatedSource);
+      }
+      return;
+    }
     translatingRef.current = false;
     setTranslating(false);
     cancel();
+    // 恢复原文：窗口未真正隐藏 / 新 OCR 识别失败时，都不该让半截译文留在文本框里。
+    setText(textBeforeTranslateRef.current);
   }, [cancel]);
 
   // 读取已配置的搜索引擎，并跟随设置窗口的变更（与文字工具栏保持一致）
@@ -131,14 +148,19 @@ export default function PinOcrResult() {
       setTranslating(false);
       if (errorMessage) {
         // 失败时恢复原文，避免流式翻译的残留片段留在文本框
+        truncatedSourceRef.current = null;
+        setIncompleteNotice(false);
         setText(textBeforeTranslateRef.current);
         setActionError(errorMessage);
       } else if (optimizedText !== null) {
         setText(optimizedText);
         setActionError("");
+        // 触达输出上限或流中断时结果只是半截译文：记住原文供下次重试使用
+        truncatedSourceRef.current = truncated ? textBeforeTranslateRef.current : null;
+        setIncompleteNotice(truncated);
       }
     }
-  }, [isLoading, optimizedText, errorMessage]);
+  }, [isLoading, optimizedText, truncated, errorMessage]);
 
   const copy = async () => {
     if (!text) return;
@@ -168,10 +190,14 @@ export default function PinOcrResult() {
       translatingRef.current = false;
       setTranslating(false);
       cancel();
+      truncatedSourceRef.current = null;
+      setIncompleteNotice(false);
       setText(textBeforeTranslateRef.current);
       return;
     }
-    if (isLoading || !text.trim()) return;
+    // 上一次结果不完整时，重试必须基于原文，而不是被覆盖后的半截译文
+    const source = truncatedSourceRef.current ?? text;
+    if (isLoading || !source.trim()) return;
     setActionError("");
     const session = sessionRef.current;
     const config = await checkAiConfig();
@@ -182,11 +208,14 @@ export default function PinOcrResult() {
       setActionError("请先配置 AI 再进行翻译");
       return;
     }
-    textBeforeTranslateRef.current = text;
+    textBeforeTranslateRef.current = source;
     translatingRef.current = true;
     setTranslating(true);
+    // 真正发起新请求时才清掉上一次的不完整原文与提示
+    truncatedSourceRef.current = null;
+    setIncompleteNotice(false);
     // 结束/取消/报错均由完成 effect（isLoading 回落）统一落定，这里无需处理
-    await optimize(text, TRANSLATE_MODE).catch(() => {});
+    await optimize(source, TRANSLATE_MODE).catch(() => {});
   };
 
   // 关闭窗口（仅隐藏）：先取消进行中的翻译，再隐藏。
@@ -209,10 +238,22 @@ export default function PinOcrResult() {
         <textarea
           aria-label="OCR 识别文本"
           value={text}
-          onChange={(e) => setText(e.target.value)}
+          onChange={(e) => {
+            // 用户手动编辑后以编辑内容为准，不再回退到上一次翻译的原文
+            truncatedSourceRef.current = null;
+            setIncompleteNotice(false);
+            setText(e.target.value);
+          }}
           readOnly={translating}
           placeholder={translating ? "翻译中..." : ""}
         />
+      )}
+      {incompleteNotice && (
+        <div className="pin-ocr-action-error" role="alert">
+          <span>
+            结果可能不完整（内容过长被截断或连接中断）；可在设置 → AI 配置中调大「输出上限」后重试
+          </span>
+        </div>
       )}
       {actionError && (
         <div className="pin-ocr-action-error" role="alert">

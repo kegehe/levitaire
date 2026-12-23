@@ -335,7 +335,9 @@
   z-index: 20;
   inset: 0 auto auto 0;
   display: grid;
-  grid-template-rows: auto minmax(150px, 1fr) auto;
+  /* 固定 4 行：header / 可选提示 / 文本 / 操作。提示不存在时第 2 行高度为 0，
+     这样提示出现不会把操作按钮挤出固定高度的面板。 */
+  grid-template-rows: auto auto minmax(150px, 1fr) auto;
   width: min(420px, calc(100vw - 24px));
   height: min(300px, calc(100vh - 24px));
   background: var(--toolbar-bg);
@@ -345,6 +347,22 @@
   cursor: default;
   overflow: hidden;
   animation: ss-panel-enter 200ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+.ss-ocr-result-header {
+  grid-row: 1;
+}
+
+.ss-ocr-result-notice {
+  grid-row: 2;
+}
+
+.ss-ocr-result-text {
+  grid-row: 3;
+}
+
+.ss-ocr-result-actions {
+  grid-row: 4;
 }
 
 .ss-ocr-result-header,
@@ -366,6 +384,16 @@
 
 .ss-ocr-result-header:active {
   cursor: grabbing;
+}
+
+/* 翻译结果被截断/中断时的持久提示，避免用户把半截译文当成完整结果 */
+.ss-ocr-result-notice {
+  padding: 6px 12px;
+  font-size: var(--text-sm);
+  line-height: var(--leading-normal);
+  color: var(--color-danger-fg);
+  background: var(--color-danger-subtle);
+  border-bottom: 1px solid var(--color-border);
 }
 
 .ss-ocr-result-text {

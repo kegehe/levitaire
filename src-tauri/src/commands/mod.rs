@@ -1506,15 +1506,31 @@ pub fn clamp_position_to_workarea(x: i32, y: i32, _win_w: i32, _win_h: i32) -> (
     (x, y)
 }
 
+/// 浮球视觉边缘距工作区右/下沿的默认留白（逻辑/物理同值，随缩放由球径体现）。
+const ORB_DEFAULT_MARGIN: f64 = 20.0;
+
+/// 由工作区右下角与窗口尺寸（物理 px）计算 orb 窗口左上角坐标。
+///
+/// 球径必须按窗口**高度**换算，不能用宽度：运行态 orb 窗口会被内容撑宽到约 135 物理 px
+/// （配置 96×96），按宽度算会把 56px 球放大成 78.75px，球被额外推离边缘。球在窗口内居中，
+/// 故窗口左上角 = 工作区右下角 − (窗尺寸 + 球径) / 2 − 留白。
+fn orb_default_origin(work_right: i32, work_bottom: i32, win_w: i32, win_h: i32) -> (i32, i32) {
+    // 与鼠标热区同源：球径/窗高是逻辑尺寸之比，乘上物理窗高得到物理球径
+    let visual_size = win_h as f64
+        * (crate::hooks::mouse::ORB_BALL_LOGICAL / crate::hooks::mouse::ORB_WINDOW_HEIGHT_LOGICAL);
+    let x = work_right as f64 - (win_w as f64 + visual_size) / 2.0 - ORB_DEFAULT_MARGIN;
+    let y = work_bottom as f64 - (win_h as f64 + visual_size) / 2.0 - ORB_DEFAULT_MARGIN;
+    (x as i32, y as i32)
+}
+
 /// 计算浮球（orb）的默认位置：主屏工作区右下角（与启动时未记忆的回退定位一致）。
-fn default_orb_position(win_w: i32, win_h: i32) -> Option<(i32, i32)> {
+pub(crate) fn default_orb_position(win_w: i32, win_h: i32) -> Option<(i32, i32)> {
     #[cfg(target_os = "windows")]
     {
         use windows::Win32::Foundation::RECT;
         use windows::Win32::UI::WindowsAndMessaging::{
             SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         };
-        let margin = 20.0f64;
         // SPI_GETWORKAREA 在 DPI-aware 进程下返回物理像素，与 PhysicalPosition 单位一致
         let mut rc = RECT::default();
         let ok = unsafe {
@@ -1527,10 +1543,7 @@ fn default_orb_position(win_w: i32, win_h: i32) -> Option<(i32, i32)> {
             .is_ok()
         };
         if ok {
-            let visual_size = 56.0 * (win_w as f64 / 96.0);
-            let x = rc.right as f64 - (win_w as f64 + visual_size) / 2.0 - margin;
-            let y = rc.bottom as f64 - (win_h as f64 + visual_size) / 2.0 - margin;
-            return Some((x as i32, y as i32));
+            return Some(orb_default_origin(rc.right, rc.bottom, win_w, win_h));
         }
     }
     #[cfg(not(target_os = "windows"))]
@@ -2337,6 +2350,46 @@ mod tests {
         assert_eq!(
             default_window_position("system-cleaner-overlay", 520, 640),
             (120, 120)
+        );
+    }
+
+    /// orb 默认落点：球径按窗口高度换算（56px 基准 / 96px 窗高），不按宽度比例放大。
+    /// 运行态窗口是 135×96（宽度被内容撑大），按宽度算会把球多推离边缘约 11px。
+    #[test]
+    fn test_orb_default_origin_uses_height_for_ball_size() {
+        // 100%：135×96（运行态）与 96×96 的球都应视为 56px，y 相同
+        let (x_wide, y_wide) = orb_default_origin(1920, 1080, 135, 96);
+        let (x_square, y_square) = orb_default_origin(1920, 1080, 96, 96);
+        assert_eq!(
+            y_wide, 984,
+            "球径应按高度换算为 56px，而不是按 135 宽放大成 78.75px"
+        );
+        assert_eq!(y_wide, y_square);
+        assert_eq!(y_square, 984);
+        // 球心 X = 窗口中心；球心到工作区右沿 = 球半径 28 + 留白 20（取整误差 ≤1px）
+        let center_x_wide = x_wide as f64 + 135.0 / 2.0;
+        let center_x_square = x_square as f64 + 96.0 / 2.0;
+        for center_x in [center_x_wide, center_x_square] {
+            let edge_gap = 1920.0 - (center_x + 28.0);
+            assert!(
+                (edge_gap - 20.0).abs() <= 1.0,
+                "球视觉边缘距右沿应约 20px，实际 {edge_gap}"
+            );
+        }
+        let center_y = y_wide as f64 + 96.0 / 2.0;
+        let bottom_gap = 1080.0 - (center_y + 28.0);
+        assert!(
+            (bottom_gap - 20.0).abs() <= 1.0,
+            "球视觉边缘距下沿应约 20px，实际 {bottom_gap}"
+        );
+
+        // 150%：窗口物理尺寸 202×144，球径也应随缩放为 84px
+        let (_, y_150) = orb_default_origin(2880, 1620, 202, 144);
+        let center_y_150 = y_150 as f64 + 144.0 / 2.0;
+        let bottom_gap_150 = 1620.0 - (center_y_150 + 42.0);
+        assert!(
+            (bottom_gap_150 - 20.0).abs() <= 1.0,
+            "150% 下距下沿应约 20px，实际 {bottom_gap_150}"
         );
     }
 

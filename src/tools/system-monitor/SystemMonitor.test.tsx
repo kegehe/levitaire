@@ -18,6 +18,7 @@ const mockEmit = vi.mocked(emit);
 const FULL_STATS = {
   timestamp_ms: 0,
   interval_ms: 1000,
+  elapsed_ms: 1000,
   uptime_secs: 0,
   cpu_usage_total: 10,
   cpu_usage_per_core: [10, 20, 30, 40, 50, 60, 70, 80],

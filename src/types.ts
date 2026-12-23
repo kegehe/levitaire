@@ -18,4 +18,6 @@ export interface AiConfig {
   model: string;
   /** API 类型："anthropic" 或 "openai" */
   api_type: string;
+  /** 单次响应输出上限（token）。0 表示自动按输入长度估算 */
+  max_tokens: number;
 }

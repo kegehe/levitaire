@@ -1,10 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { invoke } from "@tauri-apps/api/core";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   clearMockListeners,
   clearMockWindowEventHandlers,
   emitMockDragDrop,
+  emitMockEvent,
   emitMockResize,
   emitMockScaleChanged,
   mockInnerSize,
@@ -114,7 +115,20 @@ describe("StickyNote", () => {
     });
   });
 
-  it("Esc 收起时携带最新正文落盘", async () => {
+  // 输入法组合态（候选窗打开）按 Esc 是取消候选词，不能触发收起便签
+  it("输入法组合态按 Esc 不收起便签", async () => {
+    mockGetNote(noteWith({ id: "note-1", content: "拼音中" }));
+    const { container } = render(<StickyNote />);
+    await screen.findByLabelText("便利贴内容");
+
+    fireEvent.keyDown(getEditor(container), { key: "Escape", isComposing: true, keyCode: 229 });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("collect_sticky_note", expect.anything());
+  });
+
+  it("Esc 收起前先落盘最新正文", async () => {
     mockGetNote(noteWith({ id: "note-1", content: "旧文字" }));
     const { container } = render(<StickyNote />);
 
@@ -126,11 +140,604 @@ describe("StickyNote", () => {
     fireEvent.keyDown(getEditor(container), { key: "Escape" });
 
     await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith("collect_sticky_note", {
+      expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
         id: "note-1",
         content: "最新备忘",
       });
     });
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("collect_sticky_note", { id: "note-1" });
+    });
+  });
+
+  // 管理窗的「收起 / 收起全部」直接 destroy 便签窗，不会发 close-requested；
+  // 用户从便签窗点到管理窗时便签窗先失焦，必须当场把防抖中的正文落盘，而不是等 500ms。
+  it("窗口失焦时立刻保存防抖中的正文", async () => {
+    mockGetNote(noteWith({ id: "note-1", content: "旧文字" }));
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("旧文字"));
+
+    getEditor(container).textContent = "刚敲的最后几个字";
+    fireEvent.input(getEditor(container));
+    // 输入刚发生：500ms 防抖还没到，不应已经写盘
+    expect(mockInvoke).not.toHaveBeenCalledWith("update_sticky_note_content", expect.anything());
+
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+
+    expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+      id: "note-1",
+      content: "刚敲的最后几个字",
+    });
+  });
+
+  // 没有待保存输入时切走窗口不应写盘（否则每次失焦都重写 notes.json、刷新 updatedAt）
+  it("窗口失焦时若没有待保存的输入，不重复写盘", async () => {
+    mockGetNote(noteWith({ id: "note-1", content: "原内容" }));
+    render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("原内容"));
+
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("update_sticky_note_content", expect.anything());
+  });
+
+  // 正文还没水合时 latestTextRef 是空串：关闭请求不能把磁盘上的原文清空
+  it("正文尚未加载完成时收到关闭请求不会用空内容覆盖磁盘", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_note") return new Promise(() => {});
+      return Promise.resolve();
+    });
+    render(<StickyNote />);
+    expect(screen.queryByLabelText("便利贴内容")).toBeNull();
+
+    await act(async () => {
+      emitMockEvent("sticky-note-close-requested", null);
+      await Promise.resolve();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("update_sticky_note_content", expect.anything());
+  });
+
+  // 窗口内失焦（点纸色点 / 工具栏按钮）：有待保存输入才冲，没有就不写盘
+  it("窗口内失焦时只有存在待保存输入才落盘", async () => {
+    mockGetNote(noteWith({ id: "note-1", content: "原内容" }));
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("原内容"));
+
+    fireEvent.blur(getEditor(container));
+    expect(mockInvoke).not.toHaveBeenCalledWith("update_sticky_note_content", expect.anything());
+
+    getEditor(container).textContent = "刚敲的字";
+    fireEvent.input(getEditor(container));
+    fireEvent.blur(getEditor(container));
+    expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+      id: "note-1",
+      content: "刚敲的字",
+    });
+  });
+
+  // 同一内容保存还在飞时再次失焦（或关闭）不应重复发请求
+  it("同一内容保存进行中，失焦不重复写盘", async () => {
+    let resolveUpdate: (value: unknown) => void = () => {};
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "旧文字" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "update_sticky_note_content")
+        return new Promise((resolve) => {
+          resolveUpdate = resolve;
+        });
+      return Promise.resolve();
+    });
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("旧文字"));
+
+    getEditor(container).textContent = "新文字";
+    fireEvent.input(getEditor(container));
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+      id: "note-1",
+      content: "新文字",
+    });
+    const updateCalls = () =>
+      mockInvoke.mock.calls.filter(([command]) => command === "update_sticky_note_content").length;
+    expect(updateCalls()).toBe(1);
+
+    // 保存还没返回时再次失焦：同一内容不重复发
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(updateCalls()).toBe(1);
+
+    await act(async () => {
+      resolveUpdate(undefined);
+      await Promise.resolve();
+    });
+  });
+
+  // 内容改回与磁盘一致时没有差异，失焦不应再写盘（也不应触发保存失败提示）
+  it("改回已保存内容后失焦不再写盘", async () => {
+    mockGetNote(noteWith({ id: "note-1", content: "原内容" }));
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("原内容"));
+
+    getEditor(container).textContent = "临时修改";
+    fireEvent.input(getEditor(container));
+    getEditor(container).textContent = "原内容";
+    fireEvent.input(getEditor(container));
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("update_sticky_note_content", expect.anything());
+  });
+
+  // 有别的版本仍在保存时改回原内容：不能直接判定「与磁盘一致」而跳过，
+  // 否则在飞的那次落地后磁盘停在别的版本，当前内容永远不会再保存。
+  it("有保存在飞时改回原内容，仍会补发当前内容作为最终状态", async () => {
+    const updates: Array<{ content: string; resolve: () => void }> = [];
+    mockInvoke.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "A" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "update_sticky_note_content")
+        return new Promise((resolve) => {
+          updates.push({
+            content: (args as { content: string }).content,
+            resolve: () => resolve(undefined),
+          });
+        });
+      return Promise.resolve();
+    });
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("A"));
+
+    // 改为 B 并失焦：B 的保存挂起（还没落地）
+    getEditor(container).textContent = "B";
+    fireEvent.input(getEditor(container));
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    // 改回磁盘上已有的 A 再失焦：必须补发 A，作为最终状态
+    getEditor(container).textContent = "A";
+    fireEvent.input(getEditor(container));
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(updates.map((update) => update.content)).toEqual(["B", "A"]);
+  });
+
+  // 较早的保存成功、较晚的保存失败：磁盘已变成较早那次的内容，
+  // 用户改回原内容必须能补存（不能因为 savedContentRef 没更新而误判「与磁盘一致」）。
+  it("较早保存成功、较晚保存失败后，改回原内容仍会补存", async () => {
+    const updates: Array<{
+      content: string;
+      resolve: () => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    mockInvoke.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "A" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "update_sticky_note_content")
+        return new Promise((resolve, reject) => {
+          updates.push({
+            content: (args as { content: string }).content,
+            resolve: () => resolve(undefined),
+            reject: (reason) => reject(reason),
+          });
+        });
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("A"));
+
+    const typeAndBlur = async (text: string) => {
+      getEditor(container).textContent = text;
+      fireEvent.input(getEditor(container));
+      await act(async () => {
+        window.dispatchEvent(new Event("blur"));
+        await Promise.resolve();
+      });
+    };
+
+    await typeAndBlur("B"); // B 的保存挂起
+    await typeAndBlur("A"); // B 还在飞，A 也必须发出去
+    expect(updates.map((update) => update.content)).toEqual(["B", "A"]);
+
+    await act(async () => {
+      updates[0].resolve(); // B 落盘成功，磁盘变成 B
+      await Promise.resolve();
+    });
+    await act(async () => {
+      updates[1].reject("磁盘被占用"); // A 保存失败
+      await Promise.resolve();
+    });
+
+    // 再次失焦：A 与当前磁盘（B）不一致，必须补发
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(updates.map((update) => update.content)).toEqual(["B", "A", "A"]);
+    consoleSpy.mockRestore();
+  });
+
+  // 两次保存都失败、但最终内容就是磁盘上已有的内容：不该弹「保存失败」误导用户。
+  it("改回已保存内容且相应保存失败时不弹保存失败提示", async () => {
+    const updates: Array<{ reject: (reason: unknown) => void }> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "A" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "update_sticky_note_content")
+        return new Promise((_resolve, reject) => {
+          updates.push({ reject: (reason) => reject(reason) });
+        });
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("A"));
+
+    const typeAndBlur = async (text: string) => {
+      getEditor(container).textContent = text;
+      fireEvent.input(getEditor(container));
+      await act(async () => {
+        window.dispatchEvent(new Event("blur"));
+        await Promise.resolve();
+      });
+    };
+    await typeAndBlur("B"); // 请求 1（在飞）
+    await typeAndBlur("A"); // 请求 2（在飞，内容与磁盘一致）
+    expect(updates.length).toBe(2);
+
+    // 两次都失败：磁盘一直是 A，编辑区最后也是 A
+    await act(async () => {
+      updates[1].reject("磁盘被占用");
+      await Promise.resolve();
+    });
+    await act(async () => {
+      updates[0].reject("磁盘被占用");
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/保存失败/)).toBeNull();
+    consoleSpy.mockRestore();
+  });
+
+  // 较新的保存（改回已保存内容）先失败、较早的保存随后成功：不能因内容与基准相等就
+  // 清掉脏标记，否则磁盘被旧请求改成别的内容后，当前内容再也不会重写。
+  it("较新保存失败时仍有旧请求在飞，不清脏标记", async () => {
+    const updates: Array<{
+      content: string;
+      resolve: () => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    mockInvoke.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "A" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "update_sticky_note_content")
+        return new Promise((resolve, reject) => {
+          updates.push({
+            content: (args as { content: string }).content,
+            resolve: () => resolve(undefined),
+            reject: (reason) => reject(reason),
+          });
+        });
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("A"));
+
+    const typeAndBlur = async (text: string) => {
+      getEditor(container).textContent = text;
+      fireEvent.input(getEditor(container));
+      await act(async () => {
+        window.dispatchEvent(new Event("blur"));
+        await Promise.resolve();
+      });
+    };
+    await typeAndBlur("B"); // 较早请求（内容 B，在飞）
+    await typeAndBlur("A"); // 较新请求（内容 A，在飞）
+    expect(updates.map((update) => update.content)).toEqual(["B", "A"]);
+
+    // 较新的 A 保存先失败（内容与磁盘基准 A 相等），但 B 仍在飞：不能清脏
+    await act(async () => {
+      updates[1].reject("磁盘被占用");
+      await Promise.resolve();
+    });
+    await act(async () => {
+      updates[0].resolve(); // B 落地成功，磁盘变成 B
+      await Promise.resolve();
+    });
+
+    // 再次失焦：当前 A 与磁盘 B 不一致，必须重写 A
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(updates.map((update) => update.content)).toEqual(["B", "A", "A"]);
+    consoleSpy.mockRestore();
+  });
+
+  // 旧保存请求晚成功时，不能按「内容与请求一致」清掉脏标记：用户可能已把正文改回旧值，
+  // 而更新的那次请求还没落地，否则最后的内容永远不会再保存。
+  it("旧保存请求晚成功不会清掉后续输入的待保存标记", async () => {
+    const updates: Array<{ content: string; resolve: () => void }> = [];
+    mockInvoke.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "原始" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "update_sticky_note_content")
+        return new Promise((resolve) => {
+          updates.push({
+            content: (args as { content: string }).content,
+            resolve: () => resolve(undefined),
+          });
+        });
+      return Promise.resolve();
+    });
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("原始"));
+
+    const typeAndBlur = async (text: string) => {
+      getEditor(container).textContent = text;
+      fireEvent.input(getEditor(container));
+      await act(async () => {
+        window.dispatchEvent(new Event("blur"));
+        await Promise.resolve();
+      });
+    };
+
+    await typeAndBlur("A");
+    await typeAndBlur("B");
+    // 恢复窗口焦点，使第三次输入只进入防抖队列而不立即发起请求
+    await act(async () => {
+      window.dispatchEvent(new Event("focus"));
+      await Promise.resolve();
+    });
+    // 用户把正文改回 A（第三次输入还没保存）
+    getEditor(container).textContent = "A";
+    fireEvent.input(getEditor(container));
+    expect(updates.map((update) => update.content)).toEqual(["A", "B"]);
+
+    // 两次旧保存按发起顺序先后落地：都不能清掉 A 的待保存标记
+    await act(async () => {
+      updates[0].resolve();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      updates[1].resolve();
+      await Promise.resolve();
+    });
+    expect(updates.map((update) => update.content)).toEqual(["A", "B"]);
+
+    // 失焦必须把最后的 A 补存，不能因为旧请求成功就跳过
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(updates.map((update) => update.content)).toEqual(["A", "B", "A"]);
+    await act(async () => {
+      updates[2].resolve();
+      await Promise.resolve();
+    });
+  });
+
+  // 上一次保存失败后计时器已清空，但内容仍未落盘：失焦必须补存，否则管理窗随后
+  // 直接 destroy 便签窗会把刚输入的字丢掉。
+  it("保存失败后失焦仍会补存未落盘的正文", async () => {
+    let failUpdate = true;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "旧文字" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "update_sticky_note_content") {
+        return failUpdate ? Promise.reject("文件被占用") : Promise.resolve();
+      }
+      return Promise.resolve();
+    });
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("旧文字"));
+
+    getEditor(container).textContent = "新文字";
+    fireEvent.input(getEditor(container));
+    // 等 500ms 防抖保存触发并失败
+    await waitFor(
+      () => {
+        expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+          id: "note-1",
+          content: "新文字",
+        });
+      },
+      { timeout: 2000 },
+    );
+    await screen.findByText(/保存失败/);
+
+    // 占用解除后窗口失焦：即使没有挂起的计时器，也要再补存一次
+    failUpdate = false;
+    mockInvoke.mockClear();
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+      id: "note-1",
+      content: "新文字",
+    });
+  });
+
+  // 后端销毁窗口失败、降级隐藏时页面仍存活：必须复位收起中状态，重新唤出后可编辑
+  it("后端降级隐藏窗口时复位收起状态", async () => {
+    mockGetNote(noteWith({ id: "note-1", content: "旧" }));
+    const { container } = render(<StickyNote />);
+    await screen.findByLabelText("便利贴内容");
+
+    fireEvent.keyDown(getEditor(container), { key: "Escape" });
+    await waitFor(() => {
+      expect(getEditor(container).getAttribute("contenteditable")).toBe("false");
+    });
+
+    await act(async () => {
+      emitMockEvent("sticky-note-still-alive", null);
+      await Promise.resolve();
+    });
+    expect(getEditor(container).getAttribute("contenteditable")).toBe("true");
+  });
+
+  // 读取尚未完成时收到关闭失败提示也要能显示（加载分支原本是透明空窗）
+  it("加载完成前收到收起失败提示也会显示", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_note") return new Promise(() => {});
+      return Promise.resolve();
+    });
+    render(<StickyNote />);
+    await act(async () => {
+      emitMockEvent("sticky-note-close-failed", "便利贴文件只读");
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/收起失败：便利贴文件只读/)).toBeTruthy();
+  });
+
+  // 原生关闭写盘失败（如 notes.json 只读）：后端保留窗口并定向通知前端原因，必须提示。
+  it("关闭失败时窗内显示收起失败提示", async () => {
+    mockGetNote(noteWith({ id: "note-1", content: "内容" }));
+    render(<StickyNote />);
+    await screen.findByLabelText("便利贴内容");
+
+    await act(async () => {
+      emitMockEvent("sticky-note-close-failed", "便利贴文件只读");
+      await Promise.resolve();
+    });
+    expect(await screen.findByText(/收起失败：便利贴文件只读/)).toBeTruthy();
+  });
+
+  // 收起失败后窗口仍在：之后修改正文（哪怕改回旧内容）仍要能保存。
+  it("收起失败后把正文改回旧内容仍会重新保存", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "A" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "collect_sticky_note") return Promise.reject("便利贴文件只读");
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("A"));
+
+    // 改为 B 并收起：B 的保存成功，收起命令失败
+    getEditor(container).textContent = "B";
+    fireEvent.input(getEditor(container));
+    fireEvent.keyDown(getEditor(container), { key: "Escape" });
+    await screen.findByText(/收起失败/);
+    expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+      id: "note-1",
+      content: "B",
+    });
+
+    // 改回 A 并失焦：磁盘当前是 B，必须重新写盘
+    mockInvoke.mockClear();
+    getEditor(container).textContent = "A";
+    fireEvent.input(getEditor(container));
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+      id: "note-1",
+      content: "A",
+    });
+    consoleSpy.mockRestore();
+  });
+
+  // 收起请求可能因等后端事务锁而挂起：这段时间继续输入必须立即落盘，不能等 500ms 防抖
+  // （窗口随后被销毁时，挂起的计时器会随页面消失）。
+  it("收起进行中继续输入会立即落盘，不等防抖", async () => {
+    let resolveCollect: (value: unknown) => void = () => {};
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "旧" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "collect_sticky_note")
+        return new Promise((resolve) => {
+          resolveCollect = resolve;
+        });
+      return Promise.resolve();
+    });
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("旧"));
+
+    // 点收起（Esc）：收起请求挂起（先等保存落定再发出）
+    fireEvent.keyDown(getEditor(container), { key: "Escape" });
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("collect_sticky_note", { id: "note-1" });
+    });
+
+    // 收起还没完成时继续输入：应立即写盘，而不是等 500ms 防抖
+    getEditor(container).textContent = "旧+新";
+    fireEvent.input(getEditor(container));
+    expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+      id: "note-1",
+      content: "旧+新",
+    });
+
+    await act(async () => {
+      resolveCollect(undefined);
+      await Promise.resolve();
+    });
+  });
+
+  // 收起前保存失败（如正文超限 / 磁盘满）：绝不能把窗口收掉，否则未保存内容丢失
+  it("收起前保存失败时不收起便签", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_note")
+        return Promise.resolve(noteWith({ id: "note-1", content: "旧" }));
+      if (command === "get_sticky_note_images_dir") return Promise.resolve("C:/x");
+      if (command === "update_sticky_note_content")
+        return Promise.reject("便利贴内容不能超过 100000 字");
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    const { container } = render(<StickyNote />);
+    const editor = await screen.findByLabelText("便利贴内容");
+    await waitFor(() => expect(editor.textContent).toContain("旧"));
+
+    getEditor(container).textContent = "超长内容";
+    fireEvent.input(getEditor(container));
+    fireEvent.keyDown(getEditor(container), { key: "Escape" });
+
+    expect(await screen.findByText(/保存失败/)).toBeTruthy();
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(mockInvoke).not.toHaveBeenCalledWith("collect_sticky_note", expect.anything());
+    consoleSpy.mockRestore();
   });
 
   it("收起失败后不停写，后续输入仍会落盘", async () => {
@@ -159,7 +766,7 @@ describe("StickyNote", () => {
     fireEvent.keyDown(getEditor(container), { key: "Escape" });
 
     await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith("collect_sticky_note", {
+      expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
         id: "note-1",
         content: "失败后继续写",
       });
@@ -230,7 +837,14 @@ describe("StickyNote", () => {
       expect((img as HTMLImageElement).src).toContain("note-1750000000000-1/img_1_0.png");
     });
 
-    // contenteditable 的 DOM 再序列化应还原为原令牌（图片不回退文本数据丢失）
+    // contenteditable 的 DOM 再序列化应还原为原令牌（图片不回退文本数据丢失）。
+    // 先真的改一处文字再触发 input：内容未变时不会走保存（改回原文也会被判断为无差异）。
+    const textNode = Array.from(editor.childNodes).find(
+      (node): node is Text =>
+        node.nodeType === Node.TEXT_NODE && (node.textContent ?? "").includes("说明文字"),
+    );
+    expect(textNode).toBeTruthy();
+    textNode!.textContent = "说明文字（已修改）";
     fireEvent.input(getEditor(container));
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
@@ -660,8 +1274,32 @@ describe("StickyNote", () => {
       }
     });
 
-    it("右键图片可以删除：正文节点与磁盘文件一起清掉", async () => {
-      const { container, img } = await renderNoteWithImage();
+    it("右键图片可以删除：正文落盘成功后才清掉磁盘文件，正文节点同时移除", async () => {
+      let resolveUpdate: (value: unknown) => void = () => {};
+      setMockWindow({ label: "sticky-note-note-1750000000000-1" });
+      mockInvoke.mockImplementation((command: string) => {
+        if (command === "get_sticky_note")
+          return Promise.resolve(
+            noteWith({
+              id: "note-1750000000000-1",
+              content: `[[img:${IMG_REL}]]\n说明文字`,
+            }),
+          );
+        if (command === "get_sticky_note_images_dir")
+          return Promise.resolve("C:/data/levitaire/sticky-images");
+        if (command === "update_sticky_note_content")
+          return new Promise((resolve) => {
+            resolveUpdate = resolve;
+          });
+        return Promise.resolve();
+      });
+      const { container } = render(<StickyNote />);
+      const editor = await screen.findByLabelText("便利贴内容");
+      const img = await waitFor(() => {
+        const found = editor.querySelector(`img[data-note-img="${IMG_REL}"]`);
+        expect(found).toBeTruthy();
+        return found as HTMLImageElement;
+      });
       const dispose = installDesktopShell();
       try {
         fireEvent.contextMenu(img, { clientX: 40, clientY: 30 });
@@ -670,9 +1308,117 @@ describe("StickyNote", () => {
         await waitFor(() => {
           expect(container.querySelector(`img[data-note-img="${IMG_REL}"]`)).toBeNull();
         });
-        expect(mockInvoke).toHaveBeenCalledWith("delete_sticky_note_image", {
-          id: "note-1750000000000-1",
-          rel: IMG_REL,
+        // 正文保存还没返回：磁盘文件必须保留，不能先删成坏图
+        expect(mockInvoke).not.toHaveBeenCalledWith("delete_sticky_note_image", expect.anything());
+
+        await act(async () => {
+          resolveUpdate(undefined);
+          await Promise.resolve();
+        });
+        await waitFor(() => {
+          expect(mockInvoke).toHaveBeenCalledWith("delete_sticky_note_image", {
+            id: "note-1750000000000-1",
+            rel: IMG_REL,
+          });
+        });
+      } finally {
+        dispose();
+      }
+    });
+
+    it("正文保存失败时不删图片文件，并把图片恢复回正文", async () => {
+      setMockWindow({ label: "sticky-note-note-1750000000000-1" });
+      mockInvoke.mockImplementation((command: string) => {
+        if (command === "get_sticky_note")
+          return Promise.resolve(
+            noteWith({
+              id: "note-1750000000000-1",
+              content: `[[img:${IMG_REL}]]\n说明文字`,
+            }),
+          );
+        if (command === "get_sticky_note_images_dir")
+          return Promise.resolve("C:/data/levitaire/sticky-images");
+        if (command === "update_sticky_note_content")
+          return Promise.reject("磁盘已满");
+        return Promise.resolve();
+      });
+      const { container } = render(<StickyNote />);
+      const editor = await screen.findByLabelText("便利贴内容");
+      const img = await waitFor(() => {
+        const found = editor.querySelector(`img[data-note-img="${IMG_REL}"]`);
+        expect(found).toBeTruthy();
+        return found as HTMLImageElement;
+      });
+      const dispose = installDesktopShell();
+      try {
+        fireEvent.contextMenu(img, { clientX: 40, clientY: 30 });
+        fireEvent.click(document.querySelector('.app-text-menu__item[data-action="deleteImage"]')!);
+
+        await waitFor(() => {
+          expect(container.querySelector(`img[data-note-img="${IMG_REL}"]`)).toBeTruthy();
+        });
+        expect(mockInvoke).not.toHaveBeenCalledWith("delete_sticky_note_image", expect.anything());
+        // 恢复后正文内容与删除前一致
+        expect(editor.textContent).toContain("说明文字");
+      } finally {
+        dispose();
+      }
+    });
+
+    it("正文多次保存均失败且旧请求被取代时也不删图片文件，并恢复图片", async () => {
+      setMockWindow({ label: "sticky-note-note-1750000000000-1" });
+      const updates: Array<{ resolve: (v: unknown) => void; reject: (e: unknown) => void }> = [];
+      mockInvoke.mockImplementation((command: string) => {
+        if (command === "get_sticky_note")
+          return Promise.resolve(
+            noteWith({
+              id: "note-1750000000000-1",
+              content: `[[img:${IMG_REL}]]\n说明文字`,
+            }),
+          );
+        if (command === "get_sticky_note_images_dir")
+          return Promise.resolve("C:/data/levitaire/sticky-images");
+        if (command === "update_sticky_note_content")
+          return new Promise((resolve, reject) => {
+            updates.push({ resolve, reject });
+          });
+        return Promise.resolve();
+      });
+      const { container } = render(<StickyNote />);
+      const editor = await screen.findByLabelText("便利贴内容");
+      const img = await waitFor(() => {
+        const found = editor.querySelector(`img[data-note-img="${IMG_REL}"]`);
+        expect(found).toBeTruthy();
+        return found as HTMLImageElement;
+      });
+      const dispose = installDesktopShell();
+      try {
+        fireEvent.contextMenu(img, { clientX: 40, clientY: 30 });
+        fireEvent.click(document.querySelector('.app-text-menu__item[data-action="deleteImage"]')!);
+        await waitFor(() => expect(updates.length).toBe(1));
+
+        // 第二次保存（内容仍不含图片）在第一次落定前发出
+        editor.appendChild(document.createTextNode("新字"));
+        fireEvent.input(editor);
+        await act(async () => {
+          window.dispatchEvent(new Event("blur"));
+          await Promise.resolve();
+        });
+        expect(updates.length).toBe(2);
+
+        // 旧请求失败会被「已被更新内容取代」分支返回 true，不能据此误删文件
+        await act(async () => {
+          updates[0].reject("磁盘已满");
+          await Promise.resolve();
+        });
+        expect(mockInvoke).not.toHaveBeenCalledWith("delete_sticky_note_image", expect.anything());
+        await act(async () => {
+          updates[1].reject("磁盘已满");
+          await Promise.resolve();
+        });
+        expect(mockInvoke).not.toHaveBeenCalledWith("delete_sticky_note_image", expect.anything());
+        await waitFor(() => {
+          expect(container.querySelector(`img[data-note-img="${IMG_REL}"]`)).toBeTruthy();
         });
       } finally {
         dispose();
@@ -774,5 +1520,15 @@ describe("StickyNote", () => {
     expect(getEditor(container).textContent).toContain("随图文字");
     expect(mockInvoke).not.toHaveBeenCalledWith("save_sticky_note_image", expect.anything());
     expect(container.querySelector("img[data-note-img]")).toBeNull();
+
+    // 拦截默认粘贴后补回的文本也要标脏：失焦必须能落盘，不能只留在 DOM 里
+    await act(async () => {
+      window.dispatchEvent(new Event("blur"));
+      await Promise.resolve();
+    });
+    expect(mockInvoke).toHaveBeenCalledWith("update_sticky_note_content", {
+      id: "note-1",
+      content: "随图文字",
+    });
   });
 });

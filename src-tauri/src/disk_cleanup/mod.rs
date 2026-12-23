@@ -927,6 +927,10 @@ fn run_job(
     // 闸门的归还在 `_gate` 的 Drop 里 —— 放在 `publish` 之前是因为这两步都不需要持闸
     drop(_gate);
     publish(&app);
+    // 清理可能移走了待安装的更新包：让更新状态以磁盘为准，及时撤下「可安装」提示。
+    if !mode.is_dry_run() {
+        crate::updater::reconcile_after_disk_cleanup(&app);
+    }
     audit::prune();
 }
 

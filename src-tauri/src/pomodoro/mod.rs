@@ -147,6 +147,22 @@ impl Default for PomodoroState {
     }
 }
 
+/// 剩余时长的显示秒数：向上取整，仅真正到点为 0，避免最后不足 1 秒被判为结束。
+fn ceil_secs(duration: Duration) -> u64 {
+    let secs = duration.as_secs();
+    if duration.subsec_nanos() == 0 {
+        secs
+    } else {
+        secs + 1
+    }
+}
+
+/// 按指定时刻计算本轮剩余秒数；`end_time` 为 None 时返回 0（由调用方区分运行态）。
+fn remaining_secs_at(end: Option<Instant>, now: Instant) -> u64 {
+    end.map(|deadline| ceil_secs(deadline.saturating_duration_since(now)))
+        .unwrap_or(0)
+}
+
 impl PomodoroState {
     /// 读取当前配置快照
     pub fn config(&self) -> PomodoroConfig {
@@ -252,11 +268,8 @@ impl PomodoroState {
                     break;
                 }
                 let remaining = {
-                    let end = st.end_time.lock().unwrap();
-                    match *end {
-                        Some(t) => t.saturating_duration_since(Instant::now()).as_secs(),
-                        None => 0,
-                    }
+                    let end = *st.end_time.lock().unwrap();
+                    remaining_secs_at(end, Instant::now())
                 };
                 if remaining > 0 {
                     *st.remaining_secs.lock().unwrap() = remaining;
@@ -271,22 +284,8 @@ impl PomodoroState {
                         break;
                     }
                     // 到点：完成当前阶段，切换下一阶段
-                    let (completed, cfg, next_total) = {
-                        let _transition = st.transition_lock.lock().unwrap();
-                        if st.generation.load(Ordering::SeqCst) != gen
-                            || !st.running.load(Ordering::SeqCst)
-                        {
-                            break;
-                        }
-                        let completed = *st.stage.lock().unwrap();
-                        st.advance_stage();
-                        let next_stage = *st.stage.lock().unwrap();
-                        let cfg = st.config();
-                        let next_total = cfg.total_secs(next_stage);
-                        *st.remaining_secs.lock().unwrap() = next_total;
-                        *st.end_time.lock().unwrap() = None;
-                        st.running.store(false, Ordering::SeqCst);
-                        (completed, cfg, next_total)
+                    let Some((completed, cfg, next_total)) = st.complete_current_stage(gen) else {
+                        break;
                     };
                     let _ = app_handle.emit("pomodoro-complete", st.payload());
 
@@ -391,7 +390,7 @@ impl PomodoroState {
         // 与 set_config 的 remaining → end_time 锁顺序交叉。
         let end = self.end_time.lock().unwrap().take();
         if let Some(end) = end {
-            let rem = end.saturating_duration_since(Instant::now()).as_secs();
+            let rem = ceil_secs(end.saturating_duration_since(Instant::now()));
             *self.remaining_secs.lock().unwrap() = rem;
         }
     }
@@ -438,6 +437,26 @@ impl PomodoroState {
         let total = self.config().total_secs(stage);
         *self.remaining_secs.lock().unwrap() = total;
         self.active_todo_id.lock().unwrap().take();
+    }
+
+    /// 到点完成当前阶段并切换下一阶段。仅当代次未变且仍在运行时执行；
+    /// 返回 `None` 表示该线程已过期（暂停/重置/跳过或已由其他线程完成）。
+    fn complete_current_stage(&self, gen: u64) -> Option<(PomodoroStage, PomodoroConfig, u64)> {
+        let _transition = self.transition_lock.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != gen
+            || !self.running.load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        let completed = *self.stage.lock().unwrap();
+        self.advance_stage();
+        let next_stage = *self.stage.lock().unwrap();
+        let cfg = self.config();
+        let next_total = cfg.total_secs(next_stage);
+        *self.remaining_secs.lock().unwrap() = next_total;
+        *self.end_time.lock().unwrap() = None;
+        self.running.store(false, Ordering::SeqCst);
+        Some((completed, cfg, next_total))
     }
 
     /// 阶段推进：专注结束计一轮，达到轮数阈值进长休息，否则短休息；休息结束回到专注。
@@ -641,6 +660,37 @@ mod tests {
         assert_eq!(*state.stage.lock().unwrap(), PomodoroStage::ShortBreak);
         assert_eq!(*state.remaining_secs.lock().unwrap(), 300);
         assert!(!state.is_running());
+    }
+
+    #[test]
+    fn test_last_fraction_of_second_stays_running_and_switches_stage_once() {
+        let base = Instant::now();
+        let deadline = base + Duration::from_millis(750);
+        // 距截止还有 750ms：剩余显示 1 秒（> 0），不会判定到点。
+        assert_eq!(remaining_secs_at(Some(deadline), base), 1);
+        // 到点时刻才归零。
+        assert_eq!(remaining_secs_at(Some(deadline), deadline), 0);
+        assert_eq!(remaining_secs_at(None, base), 0);
+
+        let state = PomodoroState::default();
+        state.running.store(true, Ordering::SeqCst);
+        *state.end_time.lock().unwrap() = Some(deadline);
+        *state.remaining_secs.lock().unwrap() = 1;
+        let gen = state.generation.load(Ordering::SeqCst);
+
+        // 第一次到点调度：切换一次阶段并停止。
+        let first = state.complete_current_stage(gen).expect("首次到点应完成阶段");
+        assert_eq!(first.0, PomodoroStage::Focus);
+        assert!(!state.is_running());
+        assert_eq!(*state.stage.lock().unwrap(), PomodoroStage::ShortBreak);
+        assert_eq!(state.rounds_done.load(Ordering::SeqCst), 1);
+        assert_eq!(*state.remaining_secs.lock().unwrap(), 300);
+        assert!(state.end_time.lock().unwrap().is_none());
+
+        // 重复调度不得再次切换阶段或累加轮数。
+        assert!(state.complete_current_stage(gen).is_none());
+        assert_eq!(*state.stage.lock().unwrap(), PomodoroStage::ShortBreak);
+        assert_eq!(state.rounds_done.load(Ordering::SeqCst), 1);
     }
 
     /// 旧配置（仅 notify_sound=false，无 notify_sound_type）→ 提醒方式回退为 None

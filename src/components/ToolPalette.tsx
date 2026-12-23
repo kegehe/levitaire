@@ -762,10 +762,13 @@ function ToolPalette() {
                       onClick={() => {
                         if (Date.now() - lastDragAt.current > 220) handleActivate(tool);
                       }}
-                      role="button"
-                      tabIndex={0}
                       onPointerDown={(e) => {
-                        if (e.button !== 0 || (e.target as HTMLElement).closest("button")) return;
+                        if (
+                          e.button !== 0 ||
+                          (e.target as HTMLElement).closest(".palette-toggle")
+                        ) {
+                          return;
+                        }
                         pointerDrag.current = {
                           pointerId: e.pointerId,
                           fromId: tool.id,
@@ -835,24 +838,26 @@ function ToolPalette() {
                         setDraggingToolId(null);
                         setDragOverToolId(null);
                       }}
-                      onKeyDown={(e) => {
-                        if (e.target !== e.currentTarget || e.repeat) return;
-                        if (e.key === "Enter" || e.key === " ") {
-                          e.preventDefault();
-                          handleActivate(tool);
-                        }
-                      }}
                     >
                       <span className="palette-grip" aria-hidden="true">
                         <ToolIcon name="GripVertical" size={14} />
                       </span>
-                      <div className="palette-card-icon">
-                        <ToolIcon name={tool.icon} size={22} />
-                      </div>
-                      <div className="palette-card-name">{tool.name}</div>
+                      {/* 激活动作与启用开关是并列的两个按钮：卡片本身不再承担
+                          role=button，避免交互控件嵌套导致的焦点/读屏语义混乱。
+                          点击/键盘触发的 click 冒泡到卡片上的 onClick 统一走激活流程。 */}
+                      <button
+                        className="palette-card-activate"
+                        type="button"
+                        aria-label={tool.name}
+                      >
+                        <span className="palette-card-icon" aria-hidden="true">
+                          <ToolIcon name={tool.icon} size={22} />
+                        </span>
+                        <span className="palette-card-name">{tool.name}</span>
+                      </button>
                       <button
                         className={`palette-toggle ${enabled ? "is-on" : ""}`}
-                        aria-label={enabled ? "禁用" : "启用"}
+                        aria-label={`${enabled ? "禁用" : "启用"} ${tool.name}`}
                         role="switch"
                         aria-checked={enabled}
                         type="button"

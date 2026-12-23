@@ -1,11 +1,11 @@
 {
-  "version": "0.1.10",
-  "notes": "新增「文件暂存架」：把文件先放在桌面常驻小面板里，再拖进其他窗口，原文件不动；支持拖入 / 粘贴 / 截图与贴图放入、缩略图、多选排序与清空。计时器支持多个倒计时管理与重命名；待办可跨清单拖拽、导入前预览并自动备份；OCR 结果支持流式翻译与搜索。修复悬浮球隐藏后原位置仍可点击 / 弹面板、截图文字输入按 Esc 丢失标注、长截图描边被截入、录屏临时文件残留等问题；用户数据文件损坏或读不出时改为备份 / 只读保护，不再用空数据覆盖；pnpm 等目录被 junction 重定向时不再导致系统清理整体不可用。大体积数据迁出 Roaming，首次升级会自动在后台迁移。",
-  "pub_date": "2026-12-02T02:57:08.727Z",
+  "version": "0.1.11",
+  "notes": "修复桌面安装版快速输入无法唤起，降低低级键盘钩子回调超时导致的静默失效风险。\n补充快速输入启动诊断，记录触发键配置并报告转盘窗口创建失败。\n强化配置与剪贴板历史写入失败时的状态回滚，并提升桌面工具异常路径稳定性。",
+  "pub_date": "2026-12-23T03:58:04.010Z",
   "platforms": {
     "windows-x86_64": {
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVST1g5b1JFMEtyMDE5ck1rM2tGSFQ1ZUZyOEptYmhHZHpLWktBb0JVcnNTd1hkTUdBSm5LdWltQmh6eGNaUkdESXZhZWM5MzVHWGlhM2VGclI3bW5XdWE2TDBXcituV2dvPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2MTgwMjI4CWZpbGU6TGV2aXRhaXJlXzAuMS4xMF94NjQtc2V0dXAuZXhlClgwNmZBeEplcEJlbWc3aGx0clNyWXREL1FHdDZ1eGRBL3Z0alJPVW9EVVBYaWhvbE5HeXJKb0EwR1VZMWVyb3BaWnNQYUdZdTN6N0lPcUpCeFR6M0F3PT0K",
-      "url": "https://github.com/kegehe/levitaire/releases/download/v0.1.10/Levitaire_0.1.10_x64-setup.exe"
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVST1g5b1JFMEtyMDJMMmVVUHJqWGtwYUdjOHhvYnJvcEFaUVovNmNvcC9NYnBhZmd1Q2oxbWEyYjBvZnpFdXFrR0k5VDhJNTZzb3VDbkxRSnZhMEFteDRvZXM1NzAxcUFZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3OTk4MjgzCWZpbGU6TGV2aXRhaXJlXzAuMS4xMV94NjQtc2V0dXAuZXhlCkY1bDExUDNWRWlpMkdVTzhnSElITXMwam9oWkdTMFZBbHhCUDlrSUFoeHM3N2FtY1A5YzhqcVpMUlhTRWwrc1RaVEgxa3FxbDVYc3VpZnFCcXY4ZEJBPT0K",
+      "url": "https://github.com/kegehe/levitaire/releases/download/v0.1.11/Levitaire_0.1.11_x64-setup.exe"
     }
   }
 }

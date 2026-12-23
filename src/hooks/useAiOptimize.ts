@@ -14,6 +14,8 @@ interface UseAiOptimizeReturn {
   isLoading: boolean;
   /** AI 返回的优化文本（流式过程中实时更新） */
   optimizedText: string | null;
+  /** 结果是否可能不完整（触达输出上限被截断，或流在结束标记前中断） */
+  truncated: boolean;
   /** 错误信息 */
   errorMessage: string | null;
   /** 当前 AI 配置 */
@@ -25,6 +27,7 @@ interface UseAiOptimizeReturn {
 export function useAiOptimize(): UseAiOptimizeReturn {
   const [isLoading, setIsLoading] = useState(false);
   const [optimizedText, setOptimizedText] = useState<string | null>(null);
+  const [truncated, setTruncated] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [aiConfig, setAiConfig] = useState<AiConfig | null>(null);
   // Local counters restart after a remount or reload. Scope them to this Hook
@@ -99,6 +102,7 @@ export function useAiOptimize(): UseAiOptimizeReturn {
       streamedTextRef.current = "";
       streamedChunkCountRef.current = 0;
       setOptimizedText(null);
+      setTruncated(false);
       setErrorMessage(null);
 
       // 清理旧的监听器
@@ -122,6 +126,7 @@ export function useAiOptimize(): UseAiOptimizeReturn {
         const unlisten = await listen<{
           type: string;
           data?: string;
+          truncated?: boolean;
           requestId: number;
           requestScope: string;
         }>(
@@ -157,14 +162,26 @@ export function useAiOptimize(): UseAiOptimizeReturn {
                   }
                 }
                 break;
-              case "done":
+              case "done": {
                 flushChunks();
+                const wasTruncated = event.payload.truncated === true;
+                setTruncated(wasTruncated);
+                // 没有任何输出时界面上没有可展示的结果，必须报错而不是静默
+                // 回到默认状态（OCR 场景尤其不能把原文清空）。
+                if (chunks.length === 0) {
+                  setErrorMessage(
+                    wasTruncated
+                      ? "输出上限过低，AI 未返回任何内容；请在设置 → AI 配置中调大「输出上限」"
+                      : "AI 未返回任何内容，请重试或检查模型配置",
+                  );
+                }
                 setIsLoading(false);
                 loadingRef.current = false;
                 activeRequestIdRef.current = null;
                 unlistenRef.current?.();
                 unlistenRef.current = null;
                 break;
+              }
               case "error":
                 flushChunks();
                 setErrorMessage(data || "AI 调用失败");
@@ -226,6 +243,7 @@ export function useAiOptimize(): UseAiOptimizeReturn {
     streamedChunkCountRef.current = 0;
     setIsLoading(false);
     setOptimizedText(null);
+    setTruncated(false);
     setErrorMessage(null);
     unlistenRef.current?.();
     unlistenRef.current = null;
@@ -243,6 +261,7 @@ export function useAiOptimize(): UseAiOptimizeReturn {
     cancel,
     isLoading,
     optimizedText,
+    truncated,
     errorMessage,
     aiConfig,
     checkAiConfig,

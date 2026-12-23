@@ -639,6 +639,10 @@ impl TimerState {
     }
 
     fn tick(&self) -> (bool, Vec<String>) {
+        self.tick_at(now_ms())
+    }
+
+    fn tick_at(&self, now: i64) -> (bool, Vec<String>) {
         let mut data = self.data.lock().expect("timer state poisoned");
         let mut changed = false;
         let mut completed = Vec::new();
@@ -647,7 +651,7 @@ impl TimerState {
                 continue;
             }
             let was_completed = timer.completed;
-            update_running_timer(timer);
+            update_running_timer_at(timer, now);
             if timer.kind == TimerKind::Countdown && timer.remaining_secs == 0 {
                 timer.running = false;
                 timer.completed = true;
@@ -683,12 +687,20 @@ fn restore_timer(timer: &mut TimerData) {
 }
 
 fn update_running_timer(timer: &mut TimerData) {
-    let now = now_ms();
+    update_running_timer_at(timer, now_ms());
+}
+
+fn update_running_timer_at(timer: &mut TimerData, now: i64) {
     match timer.kind {
         TimerKind::Countdown => {
             timer.remaining_secs = timer
                 .deadline_unix_ms
-                .map(|deadline| ((deadline - now).max(0) as u64) / 1000)
+                .map(|deadline| {
+                    let remaining_ms = deadline.saturating_sub(now).max(0) as u64;
+                    // 剩余秒数向上取整：仅当真正到达截止时刻才为 0，
+                    // 避免最后不足 1 秒时被整除判为 0 而提前结束。
+                    remaining_ms.div_ceil(1000)
+                })
                 .unwrap_or(timer.remaining_secs);
         }
         TimerKind::Stopwatch => {}
@@ -986,6 +998,39 @@ mod tests {
         }
         assert_eq!(laps, vec![10, 15, 15]);
         assert_eq!(previous, 40);
+    }
+
+    #[test]
+    fn countdown_stays_running_until_deadline_and_completes_once() {
+        let state = TimerState::default();
+        state.set_duration("timer-1", 60).unwrap();
+        let base = 1_000_000;
+        {
+            let mut data = state.data.lock().unwrap();
+            let timer = &mut data.timers[0];
+            timer.running = true;
+            timer.deadline_unix_ms = Some(base + 750);
+        }
+
+        // 距截止还有 750ms：仍在运行，剩余显示 1 秒，不触发完成。
+        let (changed, completed) = state.tick_at(base);
+        assert!(changed);
+        assert!(completed.is_empty());
+        let timer = &state.payload().timers[0];
+        assert!(timer.running);
+        assert_eq!(timer.remaining_secs, 1);
+
+        // 到达截止时刻：完成并记录一次提醒，状态复位为停止。
+        let (_, completed) = state.tick_at(base + 750);
+        assert_eq!(completed, vec!["倒计时".to_string()]);
+        let timer = &state.payload().timers[0];
+        assert!(!timer.running);
+        assert!(timer.completed);
+        assert_eq!(timer.remaining_secs, 0);
+
+        // 后续调度不重复触发提醒。
+        let (_, completed) = state.tick_at(base + 1000);
+        assert!(completed.is_empty());
     }
 
     #[test]

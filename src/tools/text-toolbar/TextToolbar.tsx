@@ -40,6 +40,7 @@ import { charCount } from "../../utils/charCount";
 import { numbering } from "../../utils/numbering";
 import { convertToSimplified, convertToTraditional } from "../../utils/chineseConvert";
 import { clampWindowToWorkArea } from "../../utils/panelWindow";
+import { formatBytes } from "../../utils/formatBytes";
 import { useAiOptimize } from "../../hooks/useAiOptimize";
 import {
   applyThemePreferences,
@@ -104,11 +105,6 @@ function formatTime(ms: number): string {
   const m = Math.floor(totalSec / 60);
   const s = totalSec % 60;
   return `${m}:${String(s).padStart(2, "0")}`;
-}
-
-/** 字节数格式化为可读字符串（≥1024 显示 KB） */
-function formatBytes(bytes: number): string {
-  return bytes >= 1024 ? `${(bytes / 1024).toFixed(2)} KB` : `${bytes} B`;
 }
 
 /**
@@ -299,6 +295,7 @@ function FloatingToolbar() {
     cancel,
     isLoading,
     optimizedText,
+    truncated: aiTruncated,
     errorMessage: aiError,
     checkAiConfig,
   } = useAiOptimize();
@@ -1142,8 +1139,19 @@ function FloatingToolbar() {
       {state === "preview" && optimizedText && (
         <div className="toolbar-preview">
           <div className="toolbar-preview-text">{previewText}</div>
+          {aiTruncated && (
+            <div className="toolbar-preview-warning" role="alert">
+              结果可能不完整（内容过长被截断或连接中断），请勿直接替换原文；可在设置 → AI
+              配置中调大「输出上限」后重试。
+            </div>
+          )}
           <div className="toolbar-preview-actions">
-            <ToolbarButton icon="Check" label="替换" onClick={handleReplace} variant="primary" />
+            <ToolbarButton
+              icon="Check"
+              label={aiTruncated ? "仍要替换" : "替换"}
+              onClick={handleReplace}
+              variant={aiTruncated ? "danger" : "primary"}
+            />
             <ToolbarButton icon="X" label="取消" onClick={resetToDefault} variant="danger" />
           </div>
         </div>
@@ -1244,8 +1252,7 @@ function FloatingToolbar() {
         selection?.text &&
         (() => {
           const stats = charCount(selection.text);
-          const bytesDisplay =
-            stats.bytes >= 1024 ? `${(stats.bytes / 1024).toFixed(2)} KB` : `${stats.bytes} B`;
+          const bytesDisplay = formatBytes(stats.bytes);
           const items: { label: string; value: string | number; primary?: boolean }[] = [
             { label: "字符数(含空格)", value: stats.charsWithSpaces, primary: true },
             { label: "字符数(不含空格)", value: stats.charsNoSpaces },

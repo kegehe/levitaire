@@ -78,9 +78,11 @@ describe("StickyNoteManager", () => {
     // 摘要：桌面 1 张 · 已收起 1 张
     expect(screen.getByText(/桌面 1 张/)).toBeTruthy();
     expect(screen.getByText(/已收起 1 张/)).toBeTruthy();
-    // 恢复已钉便签被调用
+    // 恢复已钉便签被调用（管理窗能展示失败，要求后端回滚建窗失败的 visible）
     await waitFor(() => {
-      expect(mockInvoke).toHaveBeenCalledWith("restore_pinned_notes");
+      expect(mockInvoke).toHaveBeenCalledWith("restore_pinned_notes", {
+        rollbackOnFailure: true,
+      });
     });
   });
 
@@ -524,6 +526,845 @@ describe("StickyNoteManager", () => {
     await waitFor(() => {
       expect(mockInvoke).toHaveBeenCalledWith("collect_sticky_note", { id: "note-1" });
     });
+  });
+
+  // 动作失败不能只留一行控制台日志：只读、磁盘满、权限变化时用户看不到任何
+  // 界面变化，会以为操作生效，刷新列表后才发现便签没变。
+  it("新建失败时显示可见错误，重试成功后提示消失", async () => {
+    let failing = true;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(NOTES);
+      if (command === "restore_pinned_notes") return Promise.resolve(1);
+      if (command === "create_sticky_note" && failing)
+        return Promise.reject(new Error("便利贴文件只读，无法保存"));
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    fireEvent.click(screen.getByRole("button", { name: "新建便利贴" }));
+
+    const alert = await screen.findByRole("alert");
+    expect(alert.textContent).toMatch(/新建便利贴失败/);
+    expect(alert.textContent).toMatch(/便利贴文件只读/);
+    // 列表照常显示：这是写入失败，不是读取失败
+    expect(screen.getByText("买牛奶")).toBeTruthy();
+    // 日志仍要留下（排查用）
+    expect(consoleSpy).toHaveBeenCalledWith("新建便利贴失败:", expect.anything());
+
+    // 别的动作成功不能顺手清掉它：新建到底有没有恢复，只有再点一次新建才知道
+    fireEvent.click(screen.getByRole("button", { name: "收起该便签" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("collect_sticky_note", { id: "note-1" });
+    });
+    // 让成功回调的微任务落地后再断言，否则可能在状态更新前就检查了
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/新建便利贴失败/);
+
+    // 恢复可写后重试同一动作：成功后上一条报错必须消失
+    failing = false;
+    fireEvent.click(screen.getByRole("button", { name: "新建便利贴" }));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    consoleSpy.mockRestore();
+  });
+
+  it("收起 / 删除 / 批量 / 隐藏失败同样有可见提示", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(NOTES);
+      if (command === "restore_pinned_notes") return Promise.resolve(1);
+      if (
+        command === "collect_sticky_note" ||
+        command === "collect_all_notes" ||
+        command === "delete_sticky_note" ||
+        command === "show_all_notes" ||
+        command === "hide_sticky_notes_manager"
+      ) {
+        return Promise.reject(new Error("磁盘空间不足"));
+      }
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    // 横幅点名是哪一张便签（note-1 首行「买牛奶」），多张便签时才知道该重试谁
+    fireEvent.click(screen.getByRole("button", { name: "收起该便签" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/收起便利贴失败（买牛奶）/);
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/唤出全部便利贴失败/);
+    });
+
+    fireEvent.click(screen.getByLabelText("收起全部便利贴"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/收起全部便利贴失败/);
+    });
+
+    // 删除需二次确认，第二次点击才真正调用后端；空白便签沿用列表里的占位说法
+    const hiddenRow = screen.getByText("空白便签").closest("li") as HTMLElement;
+    fireEvent.click(within(hiddenRow).getByRole("button", { name: "删除该便签" }));
+    fireEvent.click(within(hiddenRow).getByRole("button", { name: "确认删除该便签" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/删除便利贴失败（空白便签）/);
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/磁盘空间不足/);
+
+    // 隐藏失败（window.hide() 报错）以前 .catch(() => {}) 完全静默
+    fireEvent.click(screen.getByLabelText("隐藏管理窗"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/隐藏管理窗失败/);
+    });
+    consoleSpy.mockRestore();
+  });
+
+  // 挂载恢复已钉便签以前是 `.catch(() => {})`：失败完全静默，用户只看到桌面上少了便签。
+  it("挂载时恢复已钉便签失败会显示提示而不是静默吞掉", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(NOTES);
+      if (command === "restore_pinned_notes") return Promise.reject(new Error("读取配置失败"));
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+
+    expect(await screen.findByText(/恢复已钉便利贴失败/)).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toMatch(/读取配置失败/);
+    expect(consoleSpy).toHaveBeenCalledWith("恢复已钉便利贴失败:", expect.anything());
+    // 列表照常加载，不被恢复失败挡住
+    expect(await screen.findByText("买牛奶")).toBeTruthy();
+    consoleSpy.mockRestore();
+  });
+
+  // show_all_notes 对单张建窗失败不抛错、只把失败 id 放进返回值：非空时必须提示，
+  // 否则列表刷新后全显示「已贴在桌面」，桌面上却少几张。
+  it("唤出全部只出来一部分时提示还有几张没贴回桌面", async () => {
+    const hiddenNotes = [{ ...NOTES[1] }, { ...NOTES[1], id: "note-3", content: "第三张便签" }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(hiddenNotes);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_all_notes") return Promise.resolve({ shown: 1, failed: ["note-3"] });
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    await screen.findByText("第三张便签");
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/唤出全部便利贴：有 1 张未能贴回桌面/);
+    });
+  });
+
+  // 批量警告的失败项都补齐（不再处于已收起）后，随列表刷新自动撤掉，不能一直挂着。
+  it("批量唤出的失败项补齐后警告自动消失", async () => {
+    let list = [{ ...NOTES[1] }, { ...NOTES[1], id: "note-3", content: "第三张便签" }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_all_notes") return Promise.resolve({ shown: 1, failed: ["note-3"] });
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    await screen.findByText("第三张便签");
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await screen.findByText(/唤出全部便利贴：有 1 张未能贴回桌面/);
+
+    // 用户逐张重试成功：失败项变成已贴在桌面 → 列表刷新后警告不再成立
+    list = [
+      { ...list[0], visible: true },
+      { ...list[1], visible: true },
+    ];
+    await act(async () => {
+      emitMockEvent("sticky-notes-changed", null);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+  });
+
+  // 回滚也失败（数据仍 visible=true）的失败项不能靠列表状态判断是否解决；
+  // 用户对它单张唤出成功时，成功回调要把它从警告清单里划掉。
+  it("批量唤出失败的便签重新唤出成功后，警告从清单移除", async () => {
+    // rollbackFailed 意味着回滚 visible=false 也失败：数据仍是 visible=true 的幽灵便签
+    const list = [
+      { ...NOTES[1], visible: true },
+      { ...NOTES[1], id: "note-3", content: "第二张", visible: false },
+    ];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes")
+        return Promise.resolve({ shown: 0, failed: ["note-2"], rollbackFailed: ["note-2"] });
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    expect(await screen.findByText(/恢复已钉便利贴：有 1 张未能打开/)).toBeTruthy();
+
+    // 幽灵便签显示为「已贴在桌面」（只有收起按钮），点行主体重新唤出
+    fireEvent.click(screen.getByText("空白便签").closest("button") as HTMLElement);
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+  });
+
+  // 单张唤出成功把批量失败清单收窄后，动作前发出的旧刷新（旧列表里该便签仍是已收起）
+  // 不能把失败数量改回原值。
+  it("单张唤出成功收窄失败清单后，动作前发出的旧刷新不会把数量改回去", async () => {
+    let staleResolve: ((value: unknown) => void) | null = null;
+    let holdNextList = false;
+    const hidden = [{ ...NOTES[1] }, { ...NOTES[1], id: "note-3", content: "第三张便签" }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") {
+        if (holdNextList) {
+          holdNextList = false;
+          return new Promise((resolve) => {
+            staleResolve = resolve;
+          });
+        }
+        return Promise.resolve(hidden);
+      }
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_all_notes")
+        return Promise.resolve({ shown: 0, failed: ["note-2", "note-3"] });
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    await screen.findByText("第三张便签");
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await screen.findByText(/唤出全部便利贴：有 2 张未能贴回桌面/);
+
+    // 开始一次刷新并挂起（模拟动作前发出的旧刷新）
+    holdNextList = true;
+    await act(async () => {
+      emitMockEvent("sticky-notes-changed", null);
+      await Promise.resolve();
+    });
+    expect(staleResolve).not.toBeNull();
+
+    // 对 note-2 单张唤出成功：失败清单收窄为 1 张
+    const row2 = screen.getByText("空白便签").closest("li") as HTMLElement;
+    fireEvent.click(within(row2).getByRole("button", { name: "唤出该便签" }));
+    await screen.findByText(/唤出全部便利贴：有 1 张未能贴回桌面/);
+
+    // 旧刷新这时才返回（旧列表里 note-2 仍为已收起）：不能把数量改回 2
+    await act(async () => {
+      staleResolve!(hidden);
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/有 1 张未能贴回桌面/);
+  });
+
+  // 单张唤出失败时后端会把便签回滚为已收起；此后「收起全部」成功也应清掉旧失败提示。
+  it("单张唤出失败（已回滚收起）后，收起全部成功会清掉提示", async () => {
+    const list = [{ ...NOTES[0] }, { ...NOTES[1] }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_sticky_note") return Promise.reject(new Error("建窗失败"));
+      if (command === "collect_all_notes") return Promise.resolve();
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("空白便签");
+
+    fireEvent.click(screen.getByRole("button", { name: "唤出该便签" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/唤出便利贴失败/);
+
+    fireEvent.click(screen.getByLabelText("收起全部便利贴"));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    consoleSpy.mockRestore();
+  });
+
+  // 单张唤出失败留下的提示，在整批唤出真正显示该便签后应被视为已解决，不能长期挂着。
+  it("单张唤出失败后，整批唤出成功会清掉这条失败提示", async () => {
+    const list = [{ ...NOTES[1] }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_sticky_note") return Promise.reject(new Error("建窗失败"));
+      if (command === "show_all_notes")
+        return Promise.resolve({ shown: 1, failed: [], shownIds: ["note-2"] });
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("空白便签");
+
+    fireEvent.click(screen.getByRole("button", { name: "唤出该便签" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/唤出便利贴失败/);
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    consoleSpy.mockRestore();
+  });
+
+  // 单张唤出失败且后端回滚也失败（记录仍 visible=true 却无窗口）时，「唤出全部」会跳过它；
+  // 这次成功没显示它，不能因此把失败提示清掉。
+  it("单张唤出失败的便签未被整批显示时不清掉失败提示", async () => {
+    const list = [
+      { ...NOTES[1], content: "幽灵便签", visible: true },
+      { ...NOTES[1], id: "note-3", content: "第三张便签" },
+    ];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_sticky_note") return Promise.reject(new Error("建窗失败"));
+      if (command === "show_all_notes")
+        return Promise.resolve({ shown: 1, failed: [], shownIds: ["note-3"] });
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("第三张便签");
+
+    // 点已显示便签的行主体触发唤出（聚焦/重建窗口），模拟建窗失败
+    fireEvent.click(screen.getByText("幽灵便签").closest("button") as HTMLElement);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/唤出便利贴失败/);
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("show_all_notes");
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/唤出便利贴失败/);
+    consoleSpy.mockRestore();
+  });
+
+  // 批量警告里的回滚失败项（数据 visible=true 的幽灵，界面只有行主体可点重试）
+  // 被成功唤出后，应从警告清单里移除并撤掉横幅。
+  it("回滚失败的批量警告在便签成功唤出后移除", async () => {
+    const list = [{ ...NOTES[1], content: "幽灵便签", visible: true }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes")
+        return Promise.resolve({ shown: 0, failed: ["note-2"], rollbackFailed: ["note-2"] });
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    expect(await screen.findByText(/恢复已钉便利贴：有 1 张未能打开/)).toBeTruthy();
+
+    // 幽灵便签在列表里是 visible=true（只显示「收起该便签」），点行主体重新唤出
+    fireEvent.click(screen.getByText("幽灵便签").closest("button") as HTMLElement);
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+  });
+
+  // 批量唤出部分失败后，单张重试又失败不能丢掉其余失败项；再次重试成功要恢复批量警告。
+  it("单张重试失败再成功不会丢掉批量失败清单", async () => {
+    const list = [
+      { ...NOTES[1], content: "第一张" },
+      { ...NOTES[1], id: "note-3", content: "第二张" },
+    ];
+    let showCalls = 0;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_all_notes")
+        return Promise.resolve({
+          shown: 0,
+          failed: ["note-2", "note-3"],
+          rollbackFailed: [],
+          shownIds: [],
+        });
+      if (command === "show_sticky_note") {
+        showCalls += 1;
+        return showCalls === 1 ? Promise.reject(new Error("建窗失败")) : Promise.resolve();
+      }
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("第二张");
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await screen.findByText(/唤出全部便利贴：有 2 张未能贴回桌面/);
+
+    // 单张重试 note-2 失败：横幅换成单张失败，但另一张的失败清单要保留
+    const row2 = screen.getByText("第一张").closest("li") as HTMLElement;
+    fireEvent.click(within(row2).getByRole("button", { name: "唤出该便签" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/唤出便利贴失败/);
+    });
+
+    // 再次重试成功：恢复批量警告，提示还剩 1 张未贴回
+    fireEvent.click(within(row2).getByRole("button", { name: "唤出该便签" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/唤出全部便利贴：有 1 张未能贴回桌面/);
+    });
+    consoleSpy.mockRestore();
+  });
+
+  // 批量警告之上又发生了别的单张失败：批量失败项被解决后刷新，只能清掉批量跟踪，
+  // 不能把刚发生的单张失败提示一起清掉或改写文案。
+  it("单张错误覆盖批量警告时，批量项解决不会清掉单张错误", async () => {
+    let list = [
+      { ...NOTES[1], content: "目标便签" },
+      { ...NOTES[1], id: "note-3", content: "批量失败便签" },
+    ];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_all_notes")
+        return Promise.resolve({
+          shown: 0,
+          failed: ["note-3"],
+          rollbackFailed: [],
+          shownIds: [],
+        });
+      if (command === "show_sticky_note") return Promise.reject(new Error("建窗失败"));
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("批量失败便签");
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await screen.findByText(/唤出全部便利贴：有 1 张未能贴回桌面/);
+
+    // 对 note-2 单张唤出失败：横幅换成单张错误，同时继承 note-3 的批量跟踪
+    const row2 = screen.getByText("目标便签").closest("li") as HTMLElement;
+    fireEvent.click(within(row2).getByRole("button", { name: "唤出该便签" }));
+    await waitFor(() => {
+      expect(screen.getByRole("alert").textContent).toMatch(/唤出便利贴失败/);
+    });
+
+    // note-3 被贴上桌面（批量失败项解决）：刷新只清掉批量跟踪，单张错误仍在
+    list = [list[0], { ...list[1], visible: true }];
+    await act(async () => {
+      emitMockEvent("sticky-notes-changed", null);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("批量失败便签").closest("li")?.textContent).toContain("已贴在桌面");
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/唤出便利贴失败/);
+    consoleSpy.mockRestore();
+  });
+
+  // 管理窗隐藏期间状态保留：重新显示会刷新并按列表对账，清掉「工具已禁用」这类
+  // 重新启用后已不成立的状态。
+  it("管理窗重新显示时清掉工具禁用旧提示", async () => {
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(NOTES);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "collect_sticky_note") return Promise.reject(new Error("便利贴工具已禁用"));
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    fireEvent.click(screen.getByRole("button", { name: "收起该便签" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/便利贴工具已禁用/);
+
+    await act(async () => {
+      emitMockEvent("sticky-manager-shown", null);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+    consoleSpy.mockRestore();
+  });
+
+  // 回滚失败留下的幽灵便签（visible=true 但无窗口）会被后续「唤出全部」跳过；
+  // 再次点击批量成功不能把这条尚未解决的警告清掉。
+  it("再次唤出全部不会丢掉回滚失败的幽灵警告", async () => {
+    const list = [
+      { ...NOTES[1], content: "幽灵便签", visible: true },
+      { ...NOTES[1], id: "note-3", content: "第三张便签" },
+    ];
+    let showAllCalls = 0;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "show_all_notes") {
+        showAllCalls += 1;
+        return Promise.resolve(
+          showAllCalls === 1
+            ? { shown: 0, failed: ["note-2"], rollbackFailed: ["note-2"], shownIds: [] }
+            : { shown: 1, failed: [], rollbackFailed: [], shownIds: ["note-3"] },
+        );
+      }
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("第三张便签");
+
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await screen.findByText(/唤出全部便利贴：有 1 张未能贴回桌面/);
+
+    // 第二次批量成功只显示了 note-3；note-2 是幽灵，仍未被解决
+    fireEvent.click(screen.getByLabelText("唤出全部便利贴"));
+    await waitFor(() => {
+      expect(mockInvoke.mock.calls.filter(([c]) => c === "show_all_notes").length).toBe(2);
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/有 1 张未能贴回桌面/);
+    consoleSpy.mockRestore();
+  });
+
+  // 回滚失败的幽灵便签被「收起全部」置为已收起后，就不再是「未能打开」待解决项。
+  it("回滚失败的警告在收起全部后随刷新消失", async () => {
+    let list = [{ ...NOTES[1], visible: true }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes")
+        return Promise.resolve({ shown: 0, failed: ["note-2"], rollbackFailed: ["note-2"] });
+      if (command === "collect_all_notes") {
+        list = [{ ...NOTES[1], visible: false }];
+        return Promise.resolve();
+      }
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    expect(await screen.findByText(/恢复已钉便利贴：有 1 张未能打开/)).toBeTruthy();
+
+    fireEvent.click(screen.getByLabelText("收起全部便利贴"));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("collect_all_notes");
+    });
+    await act(async () => {
+      emitMockEvent("sticky-notes-changed", null);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.queryByRole("alert")).toBeNull();
+    });
+  });
+
+  // 收起失败后即便列表显示已收起，提示也不自动消失（后端可能销毁/隐藏窗口与回滚
+  // visible=true 都失败，数据虽 false 窗口仍在桌面）；由用户关闭或重试成功清除。
+  it("收起失败的目标已收起时提示保留到手动关闭", async () => {
+    let list = [{ ...NOTES[0] }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "collect_sticky_note") return Promise.reject(new Error("写盘失败"));
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    fireEvent.click(screen.getByRole("button", { name: "收起该便签" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/收起便利贴失败/);
+
+    // 用户随后在便签窗把它收起了：列表刷新后提示仍在
+    list = [{ ...NOTES[0], visible: false }];
+    await act(async () => {
+      emitMockEvent("sticky-notes-changed", null);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(screen.getByText("买牛奶").closest("li")?.textContent).toContain("已收起");
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/收起便利贴失败/);
+
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    consoleSpy.mockRestore();
+  });
+
+  // 后端 restore 对单张建窗失败会回滚 visible=false 并把失败 id 随返回值带回，
+  // 管理窗必须把「只恢复了一部分」说出来。
+  it("挂载恢复只成功一部分时提示失败的便签", async () => {
+    const list = [
+      { ...NOTES[0], visible: false },
+      { ...NOTES[1], visible: false },
+    ];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes")
+        return Promise.resolve({ shown: 0, failed: ["note-1"] });
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+    expect(await screen.findByText(/恢复已钉便利贴：有 1 张未能打开/)).toBeTruthy();
+  });
+
+  // 挂载时首次 refresh 可能在恢复回滚前就发出：它拿到的旧快照（visible=true）不能
+  // 把刚挂出的「恢复失败」警告清掉。
+  it("动作完成前发出的刷新不能清掉刚挂出的失败警告", async () => {
+    let resolveStaleList: (value: unknown) => void = () => {};
+    let listCalls = 0;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") {
+        listCalls += 1;
+        // 第一次刷新（恢复完成前发起）挂起，稍后返回回滚前的快照
+        if (listCalls === 1)
+          return new Promise((resolve) => {
+            resolveStaleList = resolve;
+          });
+        return Promise.resolve([{ ...NOTES[0], visible: false }]);
+      }
+      if (command === "restore_pinned_notes")
+        return Promise.resolve({ shown: 0, failed: ["note-1"], rollbackFailed: [] });
+      return Promise.resolve();
+    });
+    render(<StickyNoteManager />);
+
+    // 恢复已结束、警告已挂出，但那次过期刷新还没返回
+    expect(await screen.findByText(/恢复已钉便利贴：有 1 张未能打开/)).toBeTruthy();
+    await act(async () => {
+      resolveStaleList([{ ...NOTES[0], visible: true }]);
+      await Promise.resolve();
+    });
+    // 旧快照把 note-1 当成已贴在桌面，但不能据此撤掉警告
+    expect(screen.getByRole("alert").textContent).toMatch(/恢复已钉便利贴：有 1 张未能打开/);
+  });
+
+  // 连点两次「新建」：后一次成功、前一次失败晚到。前一次已经过期，
+  // 不能把刚清掉的横幅重新挂出来 —— 用户会以为没建成，再点一次多出一张重复便签。
+  it("同一动作的旧请求晚失败，不会在重试成功后重新弹提示", async () => {
+    const createRequests: Array<{
+      resolve: (value: unknown) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(NOTES);
+      if (command === "restore_pinned_notes") return Promise.resolve(1);
+      if (command === "create_sticky_note")
+        return new Promise((resolve, reject) => {
+          createRequests.push({ resolve, reject });
+        });
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    const newBtn = screen.getByRole("button", { name: "新建便利贴" });
+    fireEvent.click(newBtn);
+    fireEvent.click(newBtn);
+    expect(createRequests.length).toBe(2);
+
+    // 后一次先成功（此时还没有任何报错）
+    await act(async () => {
+      createRequests[1].resolve("note-2");
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // 前一次随后失败：属于过期尝试，不能把横幅挂出来
+    await act(async () => {
+      createRequests[0].reject(new Error("便利贴文件只读"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    // 过期失败仍要进日志，排查时不能无声消失
+    expect(consoleSpy).toHaveBeenCalledWith("新建便利贴失败:", expect.anything());
+    consoleSpy.mockRestore();
+  });
+
+  // 同一动作连点两次且后一次先失败：用户关闭横幅后，前一次晚到的失败已被取代，
+  // 不能再把横幅重新挂出来（用户没有做任何新操作）。
+  it("被更晚尝试取代的旧失败，不会在关闭横幅后重新弹出", async () => {
+    const collectRequests: Array<{
+      resolve: (value: unknown) => void;
+      reject: (reason: unknown) => void;
+    }> = [];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(NOTES);
+      if (command === "restore_pinned_notes") return Promise.resolve(1);
+      if (command === "collect_sticky_note")
+        return new Promise((resolve, reject) => {
+          collectRequests.push({ resolve, reject });
+        });
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    const collectBtn = screen.getByRole("button", { name: "收起该便签" });
+    fireEvent.click(collectBtn);
+    fireEvent.click(collectBtn);
+    expect(collectRequests.length).toBe(2);
+
+    // 后一次先失败：横幅出现
+    await act(async () => {
+      collectRequests[1].reject(new Error("写盘失败"));
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("alert")).toBeTruthy();
+
+    // 用户手动关闭
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+
+    // 前一次随后失败：已被后一次取代，不能再挂出来
+    await act(async () => {
+      collectRequests[0].reject(new Error("写盘失败"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    // 过期失败仍要进日志（带目标便签，便于排查），不能无声消失
+    expect(consoleSpy).toHaveBeenCalledWith("收起便利贴失败（买牛奶）:", expect.anything());
+    consoleSpy.mockRestore();
+  });
+
+  // 重试进行中点了别的动作：那次成功不能让重试自己的成功「过期」，
+  // 否则重试明明成功、横幅却永远挂着。
+  it("重试进行中其他动作成功，不阻挡重试成功的清除", async () => {
+    let resolveRetry: (value: unknown) => void = () => {};
+    let createCalls = 0;
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(NOTES);
+      if (command === "restore_pinned_notes") return Promise.resolve(1);
+      if (command === "create_sticky_note") {
+        createCalls += 1;
+        if (createCalls === 1) return Promise.reject(new Error("便利贴文件只读"));
+        return new Promise((resolve) => {
+          resolveRetry = resolve;
+        });
+      }
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    const newBtn = screen.getByRole("button", { name: "新建便利贴" });
+    fireEvent.click(newBtn);
+    expect((await screen.findByRole("alert")).textContent).toMatch(/新建便利贴失败/);
+
+    // 重试（挂起），期间对另一张便签执行收起并成功
+    fireEvent.click(newBtn);
+    fireEvent.click(screen.getByRole("button", { name: "收起该便签" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("collect_sticky_note", { id: "note-1" });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    // 新建尚未有结果，报错不能先被收起的成功抹掉
+    expect(screen.getByRole("alert").textContent).toMatch(/新建便利贴失败/);
+
+    // 重试成功：清除只与新建自己的尝试序号有关，不受收起那次影响
+    await act(async () => {
+      resolveRetry("note-2");
+      await Promise.resolve();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    consoleSpy.mockRestore();
+  });
+
+  // 同名动作作用于不同便签是两件事：A 收起失败后，B 收起成功不能替 A 说「已经好了」。
+  // 关闭按钮是横幅的唯一手动出口（问题可能在别处已经处理掉）。
+  it("不同便签上的同名动作成功不清掉失败提示，横幅可手动关闭", async () => {
+    const twoPinned = [{ ...NOTES[0] }, { ...NOTES[1], content: "第二张便签", visible: true }];
+    mockInvoke.mockImplementation((command: string, args?: unknown) => {
+      if (command === "get_sticky_notes") return Promise.resolve(twoPinned);
+      if (command === "restore_pinned_notes") return Promise.resolve(2);
+      if (command === "collect_sticky_note" && (args as { id?: string })?.id === "note-1")
+        return Promise.reject(new Error("写盘失败"));
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    const row1 = screen.getByText("买牛奶").closest("li") as HTMLElement;
+    const row2 = screen.getByText("第二张便签").closest("li") as HTMLElement;
+
+    // note-1 收起失败
+    fireEvent.click(within(row1).getByRole("button", { name: "收起该便签" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/收起便利贴失败/);
+
+    // note-2 收起成功：命令相同、目标不同，不能替 note-1 清掉报错
+    fireEvent.click(within(row2).getByRole("button", { name: "收起该便签" }));
+    await waitFor(() => {
+      expect(mockInvoke).toHaveBeenCalledWith("collect_sticky_note", { id: "note-2" });
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(screen.getByRole("alert").textContent).toMatch(/收起便利贴失败/);
+
+    // 手动关闭：横幅消失，且不会顺手触发任何后端调用
+    const callsBeforeDismiss = mockInvoke.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "关闭错误提示" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(mockInvoke.mock.calls.length).toBe(callsBeforeDismiss);
+    consoleSpy.mockRestore();
+  });
+
+  // 目标便签在别处被删：列表刷新后，指向它的失败横幅不能继续挂着（还点名一张不存在的便签）。
+  it("目标便签消失后，失败横幅随列表刷新自动清除", async () => {
+    let list = [{ ...NOTES[0] }, { ...NOTES[1], content: "第二张便签", visible: true }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve(2);
+      if (command === "collect_sticky_note") return Promise.reject(new Error("写盘失败"));
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    const row1 = screen.getByText("买牛奶").closest("li") as HTMLElement;
+    fireEvent.click(within(row1).getByRole("button", { name: "收起该便签" }));
+    expect((await screen.findByRole("alert")).textContent).toMatch(/收起便利贴失败（买牛奶）/);
+
+    // 该便签在便签窗里被删除：列表刷新后已没有它
+    list = [list[1]];
+    await act(async () => {
+      emitMockEvent("sticky-notes-changed", null);
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByText("买牛奶")).toBeNull();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    consoleSpy.mockRestore();
+  });
+
+  // 列表还没刷新时便签已被删（后端返回「便利贴不存在」）：失败本身触发的刷新
+  // 必须能按最新列表清掉这条错误，否则横幅会一直点名一张不存在的便签。
+  it("失败触发的刷新发现目标已不存在时清掉错误", async () => {
+    let list = [{ ...NOTES[0] }];
+    mockInvoke.mockImplementation((command: string) => {
+      if (command === "get_sticky_notes") return Promise.resolve(list);
+      if (command === "restore_pinned_notes") return Promise.resolve({ shown: 0, failed: [] });
+      if (command === "collect_sticky_note") {
+        // 操作失败的同时后端列表里已经没有这张便签
+        list = [];
+        return Promise.reject("便利贴不存在");
+      }
+      return Promise.resolve();
+    });
+    const consoleSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    render(<StickyNoteManager />);
+    await screen.findByText("买牛奶");
+
+    const row1 = screen.getByText("买牛奶").closest("li") as HTMLElement;
+    fireEvent.click(within(row1).getByRole("button", { name: "收起该便签" }));
+
+    await waitFor(() => {
+      expect(screen.queryByText("买牛奶")).toBeNull();
+    });
+    expect(screen.queryByRole("alert")).toBeNull();
+    consoleSpy.mockRestore();
   });
 
   // 管理窗同样是无边框窗（decorations:false），没有原生标题栏。

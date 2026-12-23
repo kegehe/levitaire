@@ -2,7 +2,6 @@
 //! 流式 GIF 编码（边录边写 GifEncoder），内存峰值仅单帧 + 输出缓冲。
 //! 视频录制通过 ffmpeg 子进程 pipe 编码 MP4。
 
-pub mod gif_encoder;
 pub mod indicator;
 pub mod video_encoder;
 pub mod window_detect;
@@ -401,10 +400,14 @@ impl RecordingState {
         if !self.running.load(Ordering::SeqCst) {
             return Err("未在录制中".into());
         }
-        if self.paused.swap(true, Ordering::SeqCst) {
+        if self.paused.load(Ordering::SeqCst) {
             return Ok(()); // 已暂停，幂等
         }
-        *self.pause_start.lock().map_err(|e| e.to_string())? = Some(Instant::now());
+        // 持有 pause_start 锁直到 paused 置位，保证 elapsed_ms 看到的
+        // paused 与 pause_start 始终一致。
+        let mut pause_start = self.pause_start.lock().map_err(|e| e.to_string())?;
+        *pause_start = Some(Instant::now());
+        self.paused.store(true, Ordering::SeqCst);
         Ok(())
     }
 
@@ -414,13 +417,16 @@ impl RecordingState {
         if !self.running.load(Ordering::SeqCst) {
             return Err("未在录制中".into());
         }
-        if !self.paused.swap(false, Ordering::SeqCst) {
+        if !self.paused.load(Ordering::SeqCst) {
             return Ok(()); // 未暂停，幂等
         }
-        if let Some(pause_start) = self.pause_start.lock().map_err(|e| e.to_string())?.take() {
-            let paused = pause_start.elapsed();
-            *self.paused_duration.lock().map_err(|e| e.to_string())? += paused;
+        // 持有 pause_start 锁直到累计完成并清除 paused，避免 elapsed_ms
+        // 在中间状态读到 paused=true 且 pause_start=None 而漏扣暂停时间。
+        let mut pause_start = self.pause_start.lock().map_err(|e| e.to_string())?;
+        if let Some(ps) = pause_start.take() {
+            *self.paused_duration.lock().map_err(|e| e.to_string())? += ps.elapsed();
         }
+        self.paused.store(false, Ordering::SeqCst);
         Ok(())
     }
 
@@ -435,10 +441,12 @@ impl RecordingState {
         self.running.store(false, Ordering::SeqCst);
         self.finishing.store(true, Ordering::SeqCst);
         // 如果正在暂停，恢复以让循环退出
-        if self.paused.swap(false, Ordering::SeqCst) {
-            if let Some(pause_start) = self.pause_start.lock().map_err(|e| e.to_string())?.take() {
-                *self.paused_duration.lock().map_err(|e| e.to_string())? += pause_start.elapsed();
+        if self.paused.load(Ordering::SeqCst) {
+            let mut pause_start = self.pause_start.lock().map_err(|e| e.to_string())?;
+            if let Some(ps) = pause_start.take() {
+                *self.paused_duration.lock().map_err(|e| e.to_string())? += ps.elapsed();
             }
+            self.paused.store(false, Ordering::SeqCst);
         }
         Ok(())
     }
@@ -451,13 +459,12 @@ impl RecordingState {
             self.generation.fetch_add(1, Ordering::SeqCst);
             self.running.store(false, Ordering::SeqCst);
             self.finishing.store(true, Ordering::SeqCst);
-            if self.paused.swap(false, Ordering::SeqCst) {
-                if let Some(pause_start) =
-                    self.pause_start.lock().map_err(|e| e.to_string())?.take()
-                {
-                    *self.paused_duration.lock().map_err(|e| e.to_string())? +=
-                        pause_start.elapsed();
+            if self.paused.load(Ordering::SeqCst) {
+                let mut pause_start = self.pause_start.lock().map_err(|e| e.to_string())?;
+                if let Some(ps) = pause_start.take() {
+                    *self.paused_duration.lock().map_err(|e| e.to_string())? += ps.elapsed();
                 }
+                self.paused.store(false, Ordering::SeqCst);
             }
         } else {
             self.generation.fetch_add(1, Ordering::SeqCst);
@@ -557,19 +564,20 @@ impl RecordingState {
 
     /// 计算已录制时长（毫秒），扣除暂停时间
     pub fn elapsed_ms(&self) -> u64 {
-        // Copy each value before taking the next mutex. Mutating paths acquire
-        // pause_start before paused_duration; keeping either guard alive here
-        // would create the reverse order.
         let Some(start) = self.start_time.lock().ok().and_then(|g| *g) else {
             return 0;
         };
 
+        // 与 pause/resume/stop 保持同一加锁顺序（pause_start -> paused_duration），
+        // 并持有 pause_start 锁直到读完 paused、当前暂停起点和累计暂停时长：
+        // 否则 resume()/stop() 完成累计、清空 pause_start 的瞬间，这里可能既读到
+        // 尚未清空的 pause_start，又段读到已累计的 paused_duration，把同一段暂停扣两次。
+        let pause_start = self.pause_start.lock().ok();
         let mut elapsed = start.elapsed();
 
         // 如果当前处于暂停状态，减去本次暂停已经过的时间
         if self.paused.load(Ordering::SeqCst) {
-            let pause_start = self.pause_start.lock().ok().and_then(|g| *g);
-            if let Some(ps) = pause_start {
+            if let Some(ps) = pause_start.as_ref().and_then(|g| **g) {
                 elapsed = elapsed.saturating_sub(ps.elapsed());
             }
         }
@@ -580,6 +588,7 @@ impl RecordingState {
             .ok()
             .map(|g| *g)
             .unwrap_or(Duration::ZERO);
+        drop(pause_start);
         elapsed.saturating_sub(paused_dur).as_millis() as u64
     }
 
@@ -623,8 +632,37 @@ fn bgra_to_rgba(bgra: &[u8]) -> Vec<u8> {
     rgba
 }
 
-fn gif_frame_delay_ms(actual: Duration, fallback_ms: u32) -> u32 {
-    let elapsed_ms = actual.as_millis().min(10_000) as u32;
+fn new_gif_encoder<W: std::io::Write>(
+    writer: W,
+    encoder_speed: i32,
+) -> image::codecs::gif::GifEncoder<W> {
+    let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(writer, encoder_speed);
+    encoder
+        .set_repeat(image::codecs::gif::Repeat::Infinite)
+        .ok();
+    encoder
+}
+
+/// 将一帧按实际采集间隔写入流式 GIF 编码器。
+fn encode_gif_frame<W: std::io::Write>(
+    encoder: &mut image::codecs::gif::GifEncoder<W>,
+    img: image::RgbaImage,
+    captured_ms: u64,
+    previous_captured_ms: u64,
+    fallback_delay_ms: u32,
+) -> Result<(), image::ImageError> {
+    let delay = image::Delay::from_numer_denom_ms(
+        gif_frame_delay_ms(
+            captured_ms.saturating_sub(previous_captured_ms),
+            fallback_delay_ms,
+        ),
+        1,
+    );
+    encoder.encode_frame(image::Frame::from_parts(img, 0, 0, delay))
+}
+
+fn gif_frame_delay_ms(elapsed_ms: u64, fallback_ms: u32) -> u32 {
+    let elapsed_ms = elapsed_ms.min(10_000) as u32;
     if elapsed_ms < 10 {
         fallback_ms
     } else {
@@ -632,11 +670,66 @@ fn gif_frame_delay_ms(actual: Duration, fallback_ms: u32) -> u32 {
     }
 }
 
-/// 计算最大录制帧数：帧率 × 最长时长（秒），至少 10 帧。
-/// 不再设置额外帧数上限，保证录制时长精确由「最长时长」配置决定；
-/// 帧率与时长已分别由录制线程 clamp / 命令校验限制（组合上限约为 3600 帧）。
-fn max_frames_for(fps: u32, max_duration_sec: u32) -> u32 {
-    (fps * max_duration_sec).max(10)
+/// 有效录制时长是否已达到上限（暂停时间不计入）。
+fn recording_limit_reached(elapsed_ms: u64, max_duration_sec: u32) -> bool {
+    elapsed_ms >= u64::from(max_duration_sec) * 1000
+}
+
+/// MP4 固定帧率管线的帧节奏补偿。
+///
+/// ffmpeg 从 stdin 按固定 `-r fps` 读取原始帧，无法给每帧单独指定时间戳。
+/// 采集跟不上时，用上一帧重复填充缺口，使成片的画面时间轴与真实有效录制时间一致。
+/// 编码本身跟不上时，写入会被管道阻塞；此时调用 `resync` 重置时间轴基准，
+/// 避免把阻塞时间再换算成大量重复帧而进一步放大延迟。
+#[derive(Debug)]
+struct VideoFramePacer {
+    fps: u32,
+    max_frames: u64,
+    frames_written: u64,
+    base_elapsed_ms: u64,
+    base_frames: u64,
+}
+
+impl VideoFramePacer {
+    fn new(fps: u32, max_duration_sec: u32) -> Self {
+        Self {
+            fps,
+            max_frames: u64::from(fps) * u64::from(max_duration_sec),
+            frames_written: 0,
+            base_elapsed_ms: 0,
+            base_frames: 0,
+        }
+    }
+
+    fn timeline_slot(&self, elapsed_ms: u64) -> u64 {
+        let rel_ms = elapsed_ms.saturating_sub(self.base_elapsed_ms);
+        let rel_frames = u64::from(self.fps).saturating_mul(rel_ms) / 1000;
+        (self.base_frames + rel_frames).min(self.max_frames.saturating_sub(1))
+    }
+
+    /// 当前采集帧之前需要补写的上一帧重复次数。
+    fn duplicates_needed(&self, elapsed_ms: u64) -> u64 {
+        self.timeline_slot(elapsed_ms)
+            .saturating_sub(self.frames_written)
+    }
+
+    fn record_written(&mut self) {
+        self.frames_written += 1;
+    }
+
+    /// 以当前时刻和已写帧数为新基准（首帧或编码阻塞后使用）。
+    fn resync(&mut self, elapsed_ms: u64) {
+        self.base_elapsed_ms = elapsed_ms;
+        self.base_frames = self.frames_written;
+    }
+
+    /// 停录时补齐末帧到有效停止时刻所需的帧数（不超过时长上限）。
+    fn padding_needed(&self, elapsed_ms: u64) -> u64 {
+        let rel_ms = elapsed_ms.saturating_sub(self.base_elapsed_ms);
+        let rel_frames = (u64::from(self.fps).saturating_mul(rel_ms) + 999) / 1000;
+        let target = (self.base_frames + rel_frames).min(self.max_frames);
+        target.saturating_sub(self.frames_written)
+    }
 }
 
 // ─── GIF 流式录制循环 ─────────────────────────────────────────────
@@ -660,7 +753,7 @@ fn gif_recording_loop(app: tauri::AppHandle, gen: u64) {
 
     let fps = state.get_fps().clamp(5, 30);
     let frame_interval = Duration::from_millis(1000 / fps as u64);
-    let max_frames = max_frames_for(fps, state.max_duration_sec.load(Ordering::SeqCst));
+    let max_duration_sec = state.max_duration_sec.load(Ordering::SeqCst);
 
     // Large captures prioritize responsiveness over palette precision. NeuQuant's
     // highest sample factor is substantially faster for full-screen GIFs.
@@ -670,46 +763,47 @@ fn gif_recording_loop(app: tauri::AppHandle, gen: u64) {
         10
     };
     let mut gif_buf = LimitedVecWriter::new(MAX_GIF_OUTPUT_BYTES);
-    let mut encoder = image::codecs::gif::GifEncoder::new_with_speed(&mut gif_buf, encoder_speed);
-    encoder
-        .set_repeat(image::codecs::gif::Repeat::Infinite)
-        .ok();
+    let mut encoder = new_gif_encoder(&mut gif_buf, encoder_speed);
 
     // GIF 延迟：frame_delay_ms = 1000 / fps
     let frame_delay_ms = 1000u32 / fps;
 
     let mut frame_count: u32 = 0;
-    let mut last_capture = Instant::now();
+    let mut last_capture: Option<Instant> = None;
     // Hold one frame so its duration can use the actual interval to the next capture.
-    let mut pending_frame: Option<(image::RgbaImage, Instant)> = None;
+    // 时间戳使用扣除暂停后的有效录制时长，避免暂停时间被计入帧延时。
+    let mut pending_frame: Option<(image::RgbaImage, u64)> = None;
     let mut encode_failed = false;
 
     crate::utils::logger::log(
         "recording",
         &format!(
-            "GIF 录制开始: region=({},{}) {}x{}, fps={}, max_frames={}",
-            region.left, region.top, region.width, region.height, fps, max_frames
+            "GIF 录制开始: region=({},{}) {}x{}, fps={}, max_duration_sec={}",
+            region.left, region.top, region.width, region.height, fps, max_duration_sec
         ),
     );
 
     while state.running.load(Ordering::SeqCst)
         && state.generation.load(Ordering::SeqCst) == gen
-        && frame_count < max_frames
+        && !recording_limit_reached(state.elapsed_ms(), max_duration_sec)
     {
         // 暂停时等待
         if state.paused.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(50));
-            last_capture = Instant::now(); // 恢复后重置计时
+            last_capture = None; // 恢复后立即采集，不额外等待一个帧间隔
             continue;
         }
 
-        // 帧率控制
-        let elapsed = last_capture.elapsed();
-        if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
+        // 帧率控制（首帧/恢复后立即采集，避免白等一个帧间隔）
+        if let Some(previous_capture) = last_capture {
+            let elapsed = previous_capture.elapsed();
+            if elapsed < frame_interval {
+                std::thread::sleep(frame_interval - elapsed);
+            }
         }
         let captured_at = Instant::now();
-        last_capture = captured_at;
+        last_capture = Some(captured_at);
+        let captured_active_ms = state.elapsed_ms();
 
         // 捕获屏幕区域
         // 前端已将选区框 border 改为 outline（向外延伸到遮罩区域），
@@ -725,23 +819,22 @@ fn gif_recording_loop(app: tauri::AppHandle, gen: u64) {
                 let rgba = bgra_to_rgba(&bgra);
                 if let Some(img) = image::RgbaImage::from_raw(region.width, region.height, rgba) {
                     // 构建 GIF 帧，使用 Delay::from_numer_denom_ms 设置帧延迟
-                    if let Some((previous_img, previous_captured_at)) = pending_frame.take() {
-                        let delay = image::Delay::from_numer_denom_ms(
-                            gif_frame_delay_ms(
-                                captured_at.duration_since(previous_captured_at),
-                                frame_delay_ms,
-                            ),
-                            1,
-                        );
-                        let frame = image::Frame::from_parts(previous_img, 0, 0, delay);
-
-                        if encoder.encode_frame(frame).is_err() {
+                    if let Some((previous_img, previous_captured_ms)) = pending_frame.take() {
+                        if encode_gif_frame(
+                            &mut encoder,
+                            previous_img,
+                            captured_active_ms,
+                            previous_captured_ms,
+                            frame_delay_ms,
+                        )
+                        .is_err()
+                        {
                             crate::utils::logger::log("recording", "GIF 编码帧失败");
                             encode_failed = true;
                             break;
                         }
                     }
-                    pending_frame = Some((img, captured_at));
+                    pending_frame = Some((img, captured_active_ms));
                 }
 
                 frame_count += 1;
@@ -778,13 +871,16 @@ fn gif_recording_loop(app: tauri::AppHandle, gen: u64) {
         return;
     }
 
-    if let Some((last_img, last_captured_at)) = pending_frame.take() {
-        let delay = image::Delay::from_numer_denom_ms(
-            gif_frame_delay_ms(last_captured_at.elapsed(), frame_delay_ms),
-            1,
-        );
-        let frame = image::Frame::from_parts(last_img, 0, 0, delay);
-        if encoder.encode_frame(frame).is_err() {
+    if let Some((last_img, last_captured_ms)) = pending_frame.take() {
+        if encode_gif_frame(
+            &mut encoder,
+            last_img,
+            state.elapsed_ms(),
+            last_captured_ms,
+            frame_delay_ms,
+        )
+        .is_err()
+        {
             crate::utils::logger::log("recording", "GIF final frame encoding failed");
             let _ = state.fail_generation(gen);
             state.finish_encoding();
@@ -967,34 +1063,44 @@ fn video_recording_loop(app: tauri::AppHandle, gen: u64) {
     crate::utils::logger::log("recording", "ffmpeg started");
 
     let frame_interval = Duration::from_millis(1000 / fps as u64);
-    let max_frames = max_frames_for(fps, state.max_duration_sec.load(Ordering::SeqCst));
+    let max_duration_sec = state.max_duration_sec.load(Ordering::SeqCst);
+    let mut pacer = VideoFramePacer::new(fps, max_duration_sec);
+    // 录制时长/时间轴从 ffmpeg 就绪后开始计：ffmpeg 启动耗时不能吃掉用户的录制时长，
+    // 否则启动慢时会少录甚至一帧都录不到。
+    let recording_start_ms = state.elapsed_ms();
+    let active_elapsed_ms = || state.elapsed_ms().saturating_sub(recording_start_ms);
     let mut frame_count: u32 = 0;
     let mut write_error: Option<String> = None;
-    let mut last_capture = Instant::now();
+    let mut last_capture: Option<Instant> = None;
+    let mut last_frame: Option<Vec<u8>> = None;
+    let mut encoder_lagging = false;
 
     crate::utils::logger::log(
         "recording",
         &format!(
-            "视频录制开始: region=({},{}) {}x{}, fps={}, max_frames={}",
-            region.left, region.top, region.width, region.height, fps, max_frames
+            "视频录制开始: region=({},{}) {}x{}, fps={}, max_duration_sec={}",
+            region.left, region.top, region.width, region.height, fps, max_duration_sec
         ),
     );
 
     while state.running.load(Ordering::SeqCst)
         && state.generation.load(Ordering::SeqCst) == gen
-        && frame_count < max_frames
+        && !recording_limit_reached(active_elapsed_ms(), max_duration_sec)
     {
         if state.paused.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(50));
-            last_capture = Instant::now();
+            last_capture = None;
             continue;
         }
 
-        let elapsed = last_capture.elapsed();
-        if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
+        // 首帧/恢复后立即采集，避免把启动或恢复时间算进帧节奏
+        if let Some(previous_capture) = last_capture {
+            let elapsed = previous_capture.elapsed();
+            if elapsed < frame_interval {
+                std::thread::sleep(frame_interval - elapsed);
+            }
         }
-        last_capture = Instant::now();
+        last_capture = Some(Instant::now());
 
         // 捕获屏幕区域
         // 前端已将选区框 border 改为 outline（向外延伸到遮罩区域），
@@ -1006,7 +1112,90 @@ fn video_recording_loop(app: tauri::AppHandle, gen: u64) {
             region.height,
         ) {
             Ok(bgra) => {
-                if let Err(e) = ffmpeg.write_frame(&bgra) {
+                let active_ms = active_elapsed_ms();
+                let duplicates = if encoder_lagging || last_frame.is_none() {
+                    pacer.resync(active_ms);
+                    0
+                } else {
+                    pacer.duplicates_needed(active_ms)
+                };
+
+                let mut slow_write = false;
+                if let Some(previous) = last_frame.as_deref() {
+                    for _ in 0..duplicates {
+                        let started = Instant::now();
+                        let result = ffmpeg.write_frame(previous);
+                        let write_time = started.elapsed();
+                        if let Err(e) = result {
+                            crate::utils::logger::log(
+                                "recording",
+                                &format!("ffmpeg write frame failed: {}", e),
+                            );
+                            write_error = Some(e);
+                            break;
+                        }
+                        pacer.record_written();
+                        if write_time >= frame_interval {
+                            slow_write = true;
+                            break;
+                        }
+                    }
+                }
+
+                if write_error.is_none() {
+                    let started = Instant::now();
+                    let result = ffmpeg.write_frame(&bgra);
+                    let write_time = started.elapsed();
+                    if let Err(e) = result {
+                        crate::utils::logger::log(
+                            "recording",
+                            &format!("ffmpeg write frame failed: {}", e),
+                        );
+                        write_error = Some(e);
+                    } else {
+                        pacer.record_written();
+                        if write_time >= frame_interval {
+                            slow_write = true;
+                        }
+                        encoder_lagging = slow_write;
+                        last_frame = Some(bgra);
+                        frame_count += 1;
+                        let count = state.frame_count.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = app.emit(
+                            "recording-progress",
+                            serde_json::json!({
+                                "type": "frame",
+                                "frameCount": count,
+                                "elapsedMs": active_elapsed_ms(),
+                            }),
+                        );
+                    }
+                }
+
+                if write_error.is_some() {
+                    break;
+                }
+            }
+            Err(e) => {
+                crate::utils::logger::log("recording", &format!("capture failed: {}", e));
+            }
+        }
+    }
+
+    // 末帧补齐到实际停止的有效时刻，避免最后一帧提前结束成片。
+    if write_error.is_none() && !state.cancel_requested() && frame_count > 0 {
+        let padding = pacer.padding_needed(active_elapsed_ms());
+        // 用户手动停止时 generation 已变为 gen + 1，此时仍应补齐到停止时刻；
+        // 仅当补齐过程中再次发生停止/取消（generation 再次变化）时中断。
+        let pad_generation = state.generation.load(Ordering::SeqCst);
+        if let Some(previous) = last_frame.as_deref() {
+            for _ in 0..padding {
+                if state.cancel_requested()
+                    || state.generation.load(Ordering::SeqCst) != pad_generation
+                {
+                    break;
+                }
+                if let Err(e) = ffmpeg.write_frame(previous) {
                     crate::utils::logger::log(
                         "recording",
                         &format!("ffmpeg write frame failed: {}", e),
@@ -1014,19 +1203,7 @@ fn video_recording_loop(app: tauri::AppHandle, gen: u64) {
                     write_error = Some(e);
                     break;
                 }
-                frame_count += 1;
-                let count = state.frame_count.fetch_add(1, Ordering::SeqCst) + 1;
-                let _ = app.emit(
-                    "recording-progress",
-                    serde_json::json!({
-                        "type": "frame",
-                        "frameCount": count,
-                        "elapsedMs": state.elapsed_ms(),
-                    }),
-                );
-            }
-            Err(e) => {
-                crate::utils::logger::log("recording", &format!("capture failed: {}", e));
+                pacer.record_written();
             }
         }
     }
@@ -1139,7 +1316,7 @@ fn video_recording_loop(app: tauri::AppHandle, gen: u64) {
             "width": video_width,
             "height": video_height,
             "sizeBytes": video_bytes_len,
-            "elapsedMs": state.elapsed_ms(),
+            "elapsedMs": active_elapsed_ms(),
         }),
     );
     state.finish_encoding();
@@ -1150,22 +1327,140 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gif_frame_delay_uses_the_actual_capture_interval() {
-        assert_eq!(gif_frame_delay_ms(Duration::from_millis(1_500), 100), 1_500);
-        assert_eq!(gif_frame_delay_ms(Duration::ZERO, 100), 100);
+    fn bgra_to_rgba_swaps_red_and_blue_channels() {
+        assert_eq!(bgra_to_rgba(&[1, 2, 3, 4]), vec![3, 2, 1, 4]);
+    }
+
+    fn rgba_frame(bgra: &[u8], width: u32, height: u32) -> image::RgbaImage {
+        image::RgbaImage::from_raw(width, height, bgra_to_rgba(bgra)).unwrap()
     }
 
     #[test]
-    fn max_frames_matches_duration_without_extra_cap() {
-        // 高帧率 × 长时长不应被 600 帧上限截断（修复前会被提前终止）
-        assert_eq!(max_frames_for(30, 60), 1800);
-        assert_eq!(max_frames_for(15, 60), 900);
-        assert_eq!(max_frames_for(30, 30), 900);
-        // 默认组合与低帧率组合
-        assert_eq!(max_frames_for(10, 30), 300);
-        assert_eq!(max_frames_for(5, 60), 300);
-        // 至少 10 帧兜底
-        assert_eq!(max_frames_for(1, 1), 10);
+    fn gif_encoder_writes_multiframe_gif_with_expected_colors_and_delays() {
+        use image::AnimationDecoder as _;
+
+        // 2x2 红、蓝 BGRA 帧
+        let red = vec![
+            0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        ];
+        let blue = vec![
+            255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        ];
+
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut encoder = new_gif_encoder(&mut buf, 10);
+            // 帧延时来自实际采集间隔：50ms、100ms
+            encode_gif_frame(&mut encoder, rgba_frame(&red, 2, 2), 50, 0, 100).unwrap();
+            encode_gif_frame(&mut encoder, rgba_frame(&blue, 2, 2), 150, 50, 100).unwrap();
+        }
+        let bytes = buf.into_inner();
+
+        assert!(bytes.starts_with(b"GIF"));
+        assert!(
+            bytes.windows(11).any(|w| w == b"NETSCAPE2.0"),
+            "应写入无限循环扩展"
+        );
+
+        let decoder = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(&bytes)).unwrap();
+        let frames: Vec<_> = decoder.into_frames().collect::<Result<_, _>>().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0].buffer().get_pixel(0, 0).0, [255, 0, 0, 255]);
+        assert_eq!(frames[1].buffer().get_pixel(0, 0).0, [0, 0, 255, 255]);
+        assert_eq!(frames[0].delay().numer_denom_ms(), (50, 1));
+        assert_eq!(frames[1].delay().numer_denom_ms(), (100, 1));
+    }
+
+    #[test]
+    fn gif_frame_delay_uses_the_actual_capture_interval() {
+        assert_eq!(gif_frame_delay_ms(1_500, 100), 1_500);
+        assert_eq!(gif_frame_delay_ms(0, 100), 100);
+    }
+
+    #[test]
+    fn elapsed_ms_excludes_pause_time_for_gif_frame_delays() {
+        let state = RecordingState::default();
+        state.running.store(true, Ordering::SeqCst);
+        *state.start_time.lock().unwrap() = Some(Instant::now());
+
+        std::thread::sleep(Duration::from_millis(20));
+        state.pause().unwrap();
+        let before_pause = state.elapsed_ms();
+        std::thread::sleep(Duration::from_millis(200));
+        state.resume().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let after_resume = state.elapsed_ms();
+        // 暂停期间 200ms 不应计入有效录制时间
+        assert!(
+            after_resume.saturating_sub(before_pause) < 150,
+            "resume 后有效时长多算了暂停时间: before={before_pause}, after={after_resume}"
+        );
+
+        state.pause().unwrap();
+        let before_stop = state.elapsed_ms();
+        std::thread::sleep(Duration::from_millis(200));
+        state.stop().unwrap();
+        let after_stop = state.elapsed_ms();
+        // 暂停中直接结束，末帧延时不应包含暂停等待
+        assert!(
+            after_stop.saturating_sub(before_stop) < 100,
+            "暂停中结束多算了暂停时间: before={before_stop}, after={after_stop}"
+        );
+    }
+
+    #[test]
+    fn recording_limit_is_based_on_effective_elapsed_time() {
+        assert!(!recording_limit_reached(9_999, 10));
+        assert!(recording_limit_reached(10_000, 10));
+        assert!(recording_limit_reached(12_000, 10));
+        assert!(recording_limit_reached(1_000, 1));
+    }
+
+    #[test]
+    fn video_pacer_pads_slow_capture_intervals() {
+        let mut pacer = VideoFramePacer::new(10, 60);
+        // 首帧在 50ms 处采集：以它为时间轴起点。
+        pacer.resync(50);
+        pacer.record_written();
+        assert_eq!(pacer.frames_written, 1);
+
+        // 下一帧在 450ms 才采集到，中间 400ms 需补 3 帧重复上一帧。
+        assert_eq!(pacer.duplicates_needed(450), 3);
+        for _ in 0..3 {
+            pacer.record_written();
+        }
+        pacer.record_written(); // 当前帧
+        assert_eq!(pacer.frames_written, 5);
+
+        // 正常情况下按帧间隔采集不需要补帧。
+        assert_eq!(pacer.duplicates_needed(550), 0);
+        pacer.record_written();
+        assert_eq!(pacer.frames_written, 6);
+    }
+
+    #[test]
+    fn video_pacer_padding_stops_at_duration_limit() {
+        let mut pacer = VideoFramePacer::new(10, 1);
+        pacer.resync(0);
+        pacer.record_written(); // 第 0 帧
+        // 停录在 950ms，需补到 10 帧（上限 1 秒 × 10fps）。
+        assert_eq!(pacer.padding_needed(950), 9);
+        // 超过时长上限也不会超出上限帧数。
+        assert_eq!(pacer.padding_needed(5_000), 9);
+    }
+
+    #[test]
+    fn video_pacer_resync_discards_encoder_backlog() {
+        let mut pacer = VideoFramePacer::new(10, 10);
+        pacer.resync(0);
+        pacer.record_written();
+        // 编码阻塞导致下一帧直到 500ms 才写入：重置基准，不补 4 帧重复。
+        pacer.resync(500);
+        assert_eq!(pacer.duplicates_needed(500), 0);
+        pacer.record_written();
+        // 之后间隔 200ms（跳过一帧）只补 1 帧。
+        assert_eq!(pacer.duplicates_needed(700), 1);
+        assert_eq!(pacer.padding_needed(700), 1);
     }
 
     fn scratch(prefix: &str) -> std::path::PathBuf {

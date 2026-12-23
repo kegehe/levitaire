@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { emit, listen } from "@tauri-apps/api/event";
 import {
@@ -261,6 +261,15 @@ interface AuditJobInfo {
   sizeBytes: number;
 }
 
+/** 按需读取的一页审计明细（与 Rust 侧 `audit::AuditPage` 对应）。 */
+interface AuditPage {
+  totalEntries: number;
+  matchedEntries: number;
+  entries: AuditEntryLine[];
+}
+
+const EMPTY_AUDIT_PAGE: AuditPage = { totalEntries: 0, matchedEntries: 0, entries: [] };
+
 /** 看门狗的一条告警（§11.1）：某个目录**同时**满足"够大"与"长得够快"。 */ interface WatchAlert {
   path: string;
   bytes: number;
@@ -344,9 +353,23 @@ function SystemCleanerTool() {
   // 三个高级分区（空间分析 / 隔离区 / 审计日志）共用一个手风琴状态，一次只摊开一个。
   const [openPanel, setOpenPanel] = useState<null | "discover" | "quarantine" | "audit">(null);
   const [auditJobs, setAuditJobs] = useState<AuditJobInfo[]>([]);
+  const [auditError, setAuditError] = useState<string | null>(null);
   const [auditJobId, setAuditJobId] = useState<string | null>(null);
-  const [auditLines, setAuditLines] = useState<AuditLine[]>([]);
+  // 任务列表加载中：此时切换筛选不能拿旧任务 id 发读取请求
+  const auditListLoadingRef = useRef(false);
+  // 异步回调 / 防抖定时器里要读最新任务 id，不能依赖旧渲染闭包
+  const auditJobIdRef = useRef<string | null>(auditJobId);
+  auditJobIdRef.current = auditJobId;
+  const [auditPage, setAuditPage] = useState<AuditPage>(EMPTY_AUDIT_PAGE);
   const [auditFilter, setAuditFilter] = useState("");
+  // 异步回调（任务列表返回后）要读最新筛选词，不能用发起时的闭包旧值
+  const auditFilterRef = useRef(auditFilter);
+  auditFilterRef.current = auditFilter;
+  // 筛选请求可能乱序返回：只接受最后一次请求的结果。
+  const auditRequestSeq = useRef(0);
+  // 任务列表请求代次：用户手动切换任务或收起面板后，晚到的列表结果不得覆盖选择。
+  const auditListSeq = useRef(0);
+  const auditFilterTimer = useRef<number | null>(null);
   const [discoverVolume, setDiscoverVolume] = useState<string>("");
   const [discoverDepth, setDiscoverDepth] = useState<number>(4);
   // 隔离区清单一次最多列 QUARANTINE_ROWS_STEP 条，其余靠「加载更多 / 显示全部」
@@ -759,39 +782,152 @@ function SystemCleanerTool() {
     }
   }, [refreshQuarantine]);
 
+  useEffect(
+    () => () => {
+      if (auditFilterTimer.current !== null) {
+        window.clearTimeout(auditFilterTimer.current);
+      }
+    },
+    [],
+  );
+
+  // 切到其他折叠区时取消未发出的筛选请求，并作废在途读取/列表请求，
+  // 避免面板关闭后旧结果继续写页面或把错误提示弹到无关面板上
+  useEffect(() => {
+    if (openPanel === "audit") return;
+    auditListSeq.current += 1;
+    auditListLoadingRef.current = false;
+    auditRequestSeq.current += 1;
+    if (auditFilterTimer.current !== null) {
+      window.clearTimeout(auditFilterTimer.current);
+      auditFilterTimer.current = null;
+    }
+  }, [openPanel]);
+
+  /** 按需（分页 + 后台筛选）读一页审计明细，只保留展示所需的前 AUDIT_ROWS_MAX 条。 */
+  const loadAuditPage = useCallback(async (jobId: string, filter: string) => {
+    const seq = ++auditRequestSeq.current;
+    try {
+      const page = await invoke<AuditPage>("disk_cleanup_audit_read", {
+        jobId,
+        filter,
+        offset: 0,
+        limit: AUDIT_ROWS_MAX,
+      });
+      if (seq === auditRequestSeq.current) {
+        setAuditPage(page);
+        setAuditError(null);
+      }
+    } catch (error) {
+      if (seq === auditRequestSeq.current) {
+        // 读取失败时不能继续展示旧明细，否则会像是新筛选的结果
+        setAuditPage(EMPTY_AUDIT_PAGE);
+        setAuditError(String(error));
+      }
+    }
+  }, []);
+
   /** 展开审计日志时拉一次任务列表。 */
   const loadAuditJobs = useCallback(async () => {
+    // 重开面板时以本次立即拉取为准，别让上一次防抖里的过滤请求再发一次
+    if (auditFilterTimer.current !== null) {
+      window.clearTimeout(auditFilterTimer.current);
+      auditFilterTimer.current = null;
+    }
+    // 作废上一次展开时尚未返回的明细读取
+    auditRequestSeq.current += 1;
+    auditListLoadingRef.current = true;
+    setAuditError(null);
+    const listSeq = ++auditListSeq.current;
     try {
       const jobs = await invoke<AuditJobInfo[]>("disk_cleanup_audit_list");
+      // 列表请求期间用户已手动切换任务或面板已收起：保留用户选择，不覆盖
+      if (listSeq !== auditListSeq.current) return;
+      // 列表请求期间用户可能已修改筛选词并排了旧任务的防抖请求：直接取消，
+      // 下面会用最新筛选词加载最新任务
+      if (auditFilterTimer.current !== null) {
+        window.clearTimeout(auditFilterTimer.current);
+        auditFilterTimer.current = null;
+      }
       setAuditJobs(jobs);
       // 默认打开最近一次
       const newest = jobs[0]?.jobId ?? null;
+      auditJobIdRef.current = newest;
       setAuditJobId(newest);
+      // 新任务 id 已确定：后续筛选切换可以基于它正常防抖请求
+      auditListLoadingRef.current = false;
       if (newest) {
-        setAuditLines(await invoke<AuditLine[]>("disk_cleanup_audit_read", { jobId: newest }));
+        // 先清空旧明细，避免加载期间/失败后旧任务的路径挂在新任务名下
+        setAuditPage(EMPTY_AUDIT_PAGE);
+        // 列表请求期间用户可能已修改筛选词，必须读最新值
+        await loadAuditPage(newest, auditFilterRef.current);
       } else {
-        setAuditLines([]);
+        auditRequestSeq.current += 1;
+        setAuditPage(EMPTY_AUDIT_PAGE);
       }
     } catch (error) {
-      setActionError(String(error));
+      if (listSeq !== auditListSeq.current) return;
+      if (auditFilterTimer.current !== null) {
+        window.clearTimeout(auditFilterTimer.current);
+        auditFilterTimer.current = null;
+      }
+      auditRequestSeq.current += 1;
+      setAuditPage(EMPTY_AUDIT_PAGE);
+      setAuditError(String(error));
+    } finally {
+      if (listSeq === auditListSeq.current) {
+        auditListLoadingRef.current = false;
+      }
     }
-  }, []);
+  }, [loadAuditPage]);
 
-  const selectAuditJob = useCallback(async (jobId: string) => {
-    setAuditJobId(jobId);
-    try {
-      setAuditLines(await invoke<AuditLine[]>("disk_cleanup_audit_read", { jobId }));
-    } catch (error) {
-      setActionError(String(error));
-    }
-  }, []);
+  const selectAuditJob = useCallback(
+    async (jobId: string) => {
+      if (auditFilterTimer.current !== null) {
+        window.clearTimeout(auditFilterTimer.current);
+        auditFilterTimer.current = null;
+      }
+      // 手动选择优先于仍在途的列表自动选择
+      auditListSeq.current += 1;
+      auditListLoadingRef.current = false;
+      auditJobIdRef.current = jobId;
+      setAuditJobId(jobId);
+      // 先清掉上一个任务的明细，避免请求失败时旧任务的路径挂在新任务名下
+      setAuditPage(EMPTY_AUDIT_PAGE);
+      await loadAuditPage(jobId, auditFilterRef.current);
+    },
+    [loadAuditPage],
+  );
+
+  const changeAuditFilter = useCallback(
+    (text: string) => {
+      auditFilterRef.current = text;
+      setAuditFilter(text);
+      if (auditFilterTimer.current !== null) {
+        window.clearTimeout(auditFilterTimer.current);
+        auditFilterTimer.current = null;
+      }
+      // 旧筛选下的请求与明细立即作废，不能让晚到的旧响应挂在新筛选名下
+      auditRequestSeq.current += 1;
+      setAuditPage(EMPTY_AUDIT_PAGE);
+      const jobId = auditJobIdRef.current;
+      // 任务列表还在加载：返回后会按最新筛选词加载最新任务，不要用旧任务 id 发请求
+      if (!jobId || auditListLoadingRef.current) return;
+      auditFilterTimer.current = window.setTimeout(() => {
+        auditFilterTimer.current = null;
+        void loadAuditPage(jobId, text);
+      }, AUDIT_FILTER_DEBOUNCE_MS);
+    },
+    [loadAuditPage],
+  );
 
   const exportAudit = useCallback(async () => {
     if (!auditJobId) return;
+    setAuditError(null);
     try {
       await invoke("disk_cleanup_audit_export", { jobId: auditJobId });
     } catch (error) {
-      setActionError(String(error));
+      setAuditError(String(error));
     }
   }, [auditJobId]);
 
@@ -901,17 +1037,6 @@ function SystemCleanerTool() {
     for (const report of status?.reports ?? []) map.set(report.ruleId, report);
     return map;
   }, [status]);
-
-  /** 审计明细里的删除/跳过/失败条目（表头与汇总行不在这里展示），按筛选词过滤。 */
-  const auditFiltered = useMemo<AuditEntryLine[]>(() => {
-    const entries = auditLines.filter((line): line is AuditEntryLine => line.kind === "entry");
-    const needle = auditFilter.trim().toLowerCase();
-    if (!needle) return entries;
-    return entries.filter(
-      (line) =>
-        line.path.toLowerCase().includes(needle) || line.ruleId.toLowerCase().includes(needle),
-    );
-  }, [auditLines, auditFilter]);
 
   const ledger = status?.ledger ?? EMPTY_LEDGER;
   const hasResult = scanned && (status?.reports.length ?? 0) > 0;
@@ -1718,7 +1843,13 @@ function SystemCleanerTool() {
                 onClick={() => {
                   const next = openPanel !== "audit";
                   setOpenPanel(next ? "audit" : null);
-                  if (next) void loadAuditJobs();
+                  if (next) {
+                    void loadAuditJobs();
+                  } else if (auditFilterTimer.current !== null) {
+                    // 收起面板后不需要再为未发出的筛选去后台扫日志
+                    window.clearTimeout(auditFilterTimer.current);
+                    auditFilterTimer.current = null;
+                  }
                 }}
               >
                 <span className="cleaner-fold-nm">审计日志</span>
@@ -1730,18 +1861,20 @@ function SystemCleanerTool() {
                   <AuditSection
                     jobs={auditJobs}
                     jobId={auditJobId}
-                    lines={auditFiltered}
+                    lines={auditPage.entries}
+                    totalEntries={auditPage.totalEntries}
+                    matchedEntries={auditPage.matchedEntries}
                     filter={auditFilter}
                     onSelectJob={(id) => void selectAuditJob(id)}
-                    onFilter={setAuditFilter}
+                    onFilter={changeAuditFilter}
                     onExport={() => void exportAudit()}
                   />
                 </div>
               )}
             </>
           )}
-          {(actionError || status?.error) && (
-            <div className="cleaner-alert">{actionError ?? status?.error}</div>
+          {(actionError || auditError || status?.error) && (
+            <div className="cleaner-alert">{actionError ?? auditError ?? status?.error}</div>
           )}
         </div>
 
@@ -1874,6 +2007,9 @@ type AuditEntryLine = Extract<AuditLine, { kind: "entry" }>;
 /** 一次最多列这么多条：审计日志可能有几万条，全渲染会把面板拖死。 */
 const AUDIT_ROWS_MAX = 200;
 
+/** 筛选输入防抖：每敲一个字都去后台整份扫一遍，大日志下会堆积并发读取。 */
+const AUDIT_FILTER_DEBOUNCE_MS = 120;
+
 const AUDIT_ACTION_LABELS: Record<string, string> = {
   deleted: "已删除",
   quarantined: "已隔离",
@@ -1894,6 +2030,8 @@ interface AuditSectionProps {
   jobs: AuditJobInfo[];
   jobId: string | null;
   lines: AuditEntryLine[];
+  totalEntries: number;
+  matchedEntries: number;
   filter: string;
   onSelectJob: (jobId: string) => void;
   onFilter: (text: string) => void;
@@ -1911,6 +2049,8 @@ function AuditSection({
   jobs,
   jobId,
   lines,
+  totalEntries,
+  matchedEntries,
   filter,
   onSelectJob,
   onFilter,
@@ -1955,10 +2095,11 @@ function AuditSection({
             </button>
           </div>
           <div className="cleaner-muted">
-            共 {lines.length} 条
-            {lines.length > AUDIT_ROWS_MAX && `（只显示前 ${AUDIT_ROWS_MAX} 条）`}
+            共 {matchedEntries} 条
+            {matchedEntries !== totalEntries && `（全部 ${totalEntries} 条）`}
+            {matchedEntries > AUDIT_ROWS_MAX && `（只显示前 ${AUDIT_ROWS_MAX} 条）`}
           </div>
-          {lines.slice(0, AUDIT_ROWS_MAX).map((line, index) => (
+          {lines.map((line, index) => (
             <div key={`${line.ts}-${index}`} className="cleaner-audit-row">
               <span className={`cleaner-audit-action cleaner-${auditTone(line.action)}`}>
                 {AUDIT_ACTION_LABELS[line.action] ?? line.action}

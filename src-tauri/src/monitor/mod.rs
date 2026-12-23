@@ -32,8 +32,11 @@ use tauri::{Emitter, Manager};
 pub struct MonitorStats {
     /// 采集时刻（epoch 毫秒），前端可对齐/丢弃过期帧
     pub timestamp_ms: u64,
-    /// 本次采集间隔（毫秒），前端据此换算速率基数
+    /// 配置的采集间隔（毫秒），与 `elapsed_ms` 对照可看出采集本身耗时
     pub interval_ms: u64,
+    /// 距上次网络采样的真实间隔（毫秒）。采集本身有耗时，且切档后首帧仍跨越旧间隔，
+    /// 速率用配置间隔换算会偏高，故实测间隔随 payload 下发以便核对。
+    pub elapsed_ms: u64,
     /// 系统开机时长（秒）
     pub uptime_secs: u64,
     // CPU
@@ -194,6 +197,9 @@ impl MonitorState {
             let alive = |st: &MonitorState| {
                 st.running.load(Ordering::SeqCst) && st.generation.load(Ordering::SeqCst) == gen
             };
+            // 上一次读取网络计数器的时刻，网速按它与本次的实测间隔换算。
+            // 线程启动首帧无基线（prev_net 已清空），速率为 0，无需参与计算。
+            let mut last_net_sample: Option<Instant> = None;
             // 主循环
             while let Some(st) = app_handle.try_state::<MonitorState>() {
                 if !alive(&st) {
@@ -211,7 +217,18 @@ impl MonitorState {
                     next_sampler_retry = Instant::now() + Duration::from_secs(10);
                 }
                 let interval_ms = st.interval_ms.load(Ordering::SeqCst).max(200);
-                let payload = collect(&st, interval_ms, &mut disk_io_sampler, &mut gpu_sampler);
+                let payload = collect(
+                    &st,
+                    gen,
+                    interval_ms,
+                    &mut last_net_sample,
+                    &mut disk_io_sampler,
+                    &mut gpu_sampler,
+                );
+                // 采集期间可能已被 stop 作废：作废线程不能再推送过期帧
+                if !alive(&st) {
+                    break;
+                }
                 let _ = app_handle.emit("monitor-stats", payload);
                 std::thread::sleep(std::time::Duration::from_millis(interval_ms));
             }
@@ -237,10 +254,13 @@ impl MonitorState {
     }
 }
 
-/// 采集一次系统指标快照
+/// 采集一次系统指标快照。`last_net_sample` 为上一次读取网络计数器的时刻（首帧为 None），
+/// 本次与它的差值写入 `elapsed_ms`，网速也以它为分母；`interval_ms` 是配置值，仅随 payload 下发。
 fn collect(
     st: &MonitorState,
+    gen: u64,
     interval_ms: u64,
+    last_net_sample: &mut Option<Instant>,
     disk_io_sampler: &mut Option<DiskIoSampler>,
     gpu_sampler: &mut Option<GpuSampler>,
 ) -> MonitorStats {
@@ -251,7 +271,7 @@ fn collect(
         .unwrap_or(0);
 
     #[cfg(target_os = "windows")]
-    let cpu_total = windows_cpu_usage(st);
+    let cpu_total = windows_cpu_usage(st, gen);
     #[cfg(not(target_os = "windows"))]
     let mut cpu_total = 0.0;
 
@@ -259,6 +279,27 @@ fn collect(
     // sysinfo's PDH fallback can report a failed idle counter as 100% busy.
     let (per_core, freq, mem_used, mem_total, mem_available) = match st.sys.lock() {
         Ok(mut sys) => {
+            // 旧线程可能在 stop→start 之后才拿到 sys 锁：失配时放弃刷新，
+            // 避免用旧代次的采样污染新线程的 CPU 基线。
+            if st.generation.load(Ordering::SeqCst) != gen || !st.running.load(Ordering::SeqCst) {
+                return MonitorStats {
+                    timestamp_ms,
+                    interval_ms,
+                    elapsed_ms: 0,
+                    uptime_secs,
+                    cpu_usage_total: cpu_total,
+                    cpu_usage_per_core: Vec::new(),
+                    cpu_freq_mhz: Vec::new(),
+                    mem_used: 0,
+                    mem_total: 0,
+                    mem_available: 0,
+                    net: Vec::new(),
+                    disks: Vec::new(),
+                    disk_io: None,
+                    gpu: GpuStat::unavailable(),
+                    battery: get_battery(),
+                };
+            }
             // 刷新各核使用率：所有平台都需要（per-core 取自 sysinfo）。
             // Windows 上总使用率仍走 GetSystemTimes（见 windows_cpu_usage），
             // 故仅非 Windows 读取 global_cpu_usage()。
@@ -296,32 +337,46 @@ fn collect(
         Err(_) => (Vec::new(), Vec::new(), 0, 0, 0),
     };
 
-    // 网络：速率 = 累计增量 ÷ 间隔秒
+    // 网络：速率 = 累计增量 ÷ 两次读取计数器的真实间隔（非配置间隔）
+    // 时间戳取在计数器读取点：间隔 = 配置间隔 + 采集耗时，切档首帧还跨着旧间隔，
+    // 用配置间隔当分母会让读数偏高、切档时冒尖峰。
+    let mut net_elapsed = Duration::ZERO;
     let net = match (st.nets.lock(), st.prev_net.lock()) {
         (Ok(mut nets), Ok(mut prev)) => {
             nets.refresh(); // 更新现有接口的累计值（不重新枚举）
-            let interval_secs = (interval_ms as f64) / 1000.0;
-            let mut out: Vec<NetInterfaceStat> = Vec::new();
-            for (name, data) in nets.list().iter() {
-                let cur_rx = data.total_received();
-                let cur_tx = data.total_transmitted();
-                let (rx_rate, tx_rate) = match prev.get(name) {
-                    Some(&(prev_rx, prev_tx)) => {
-                        let dr = cur_rx.saturating_sub(prev_rx) as f64 / interval_secs;
-                        let dt = cur_tx.saturating_sub(prev_tx) as f64 / interval_secs;
-                        (dr, dt)
-                    }
-                    // 首次无基线，速率发 0
-                    None => (0.0, 0.0),
-                };
-                prev.insert(name.clone(), (cur_rx, cur_tx));
-                out.push(NetInterfaceStat {
-                    name: name.clone(),
-                    rx_rate,
-                    tx_rate,
-                });
+            let sampled_at = Instant::now();
+            // stop() 后旧线程可能已通过循环入口检查正在 collect：绝不能让旧线程
+            // 写入共享基线，否则紧随 start 的新线程会被过期计数污染
+            if st.generation.load(Ordering::SeqCst) != gen || !st.running.load(Ordering::SeqCst) {
+                Vec::new()
+            } else {
+                let previous_sample = *last_net_sample;
+                net_elapsed = previous_sample
+                    .map(|previous| sampled_at.saturating_duration_since(previous))
+                    .unwrap_or(Duration::ZERO);
+                *last_net_sample = Some(sampled_at);
+                let mut out: Vec<NetInterfaceStat> = Vec::new();
+                for (name, data) in nets.list().iter() {
+                    let cur_rx = data.total_received();
+                    let cur_tx = data.total_transmitted();
+                    let (rx_rate, tx_rate) = match (previous_sample, prev.get(name)) {
+                        // 本线程首帧（或无基线）：即使共享表里残留旧值也一律发 0，
+                        // 避免 elapsed 为 0 时把增量放大上千倍
+                        (Some(_), Some(&(prev_rx, prev_tx))) => (
+                            bytes_per_sec(cur_rx.saturating_sub(prev_rx), net_elapsed),
+                            bytes_per_sec(cur_tx.saturating_sub(prev_tx), net_elapsed),
+                        ),
+                        _ => (0.0, 0.0),
+                    };
+                    prev.insert(name.clone(), (cur_rx, cur_tx));
+                    out.push(NetInterfaceStat {
+                        name: name.clone(),
+                        rx_rate,
+                        tx_rate,
+                    });
+                }
+                out
             }
-            out
         }
         _ => Vec::new(),
     };
@@ -367,6 +422,7 @@ fn collect(
     MonitorStats {
         timestamp_ms,
         interval_ms,
+        elapsed_ms: u64::try_from(net_elapsed.as_millis()).unwrap_or(u64::MAX),
         uptime_secs,
         cpu_usage_total: cpu_total,
         cpu_usage_per_core: per_core,
@@ -380,6 +436,14 @@ fn collect(
         gpu,
         battery,
     }
+}
+
+/// 字节增量 → 速率（bytes/s）。分母用两次网络采样的实测间隔，而非配置间隔：
+/// 采集本身有耗时，切档后的首帧还跨着旧间隔。间隔为 0（首帧）时按 1ms 兜底，
+/// 避免除零（首帧无基线，调用方本就不会取速率）。
+fn bytes_per_sec(delta: u64, elapsed: Duration) -> f64 {
+    let secs = elapsed.as_secs_f64().max(0.001);
+    delta as f64 / secs
 }
 
 /// Normalizes a PDH byte-rate reading. Invalid values are unavailable, not zero.
@@ -693,7 +757,7 @@ fn cpu_usage_from_times(previous: CpuTimes, current: CpuTimes) -> Option<f64> {
 }
 
 #[cfg(target_os = "windows")]
-fn windows_cpu_usage(st: &MonitorState) -> f64 {
+fn windows_cpu_usage(st: &MonitorState, gen: u64) -> f64 {
     let current = match read_windows_cpu_times() {
         Some(times) => times,
         None => return 0.0,
@@ -702,6 +766,10 @@ fn windows_cpu_usage(st: &MonitorState) -> f64 {
         Ok(previous) => previous,
         Err(_) => return 0.0,
     };
+    // 持锁后再校验代次：stop→start 已清空基线时，旧线程绝不能把过期计数写回去
+    if st.generation.load(Ordering::SeqCst) != gen || !st.running.load(Ordering::SeqCst) {
+        return 0.0;
+    }
     let usage = previous.and_then(|times| cpu_usage_from_times(times, current));
     *previous = Some(current);
     usage.unwrap_or(0.0)
@@ -828,6 +896,7 @@ mod tests {
         let stats = MonitorStats {
             timestamp_ms: 0,
             interval_ms: 1000,
+            elapsed_ms: 1000,
             uptime_secs: 0,
             cpu_usage_total: 0.0,
             cpu_usage_per_core: vec![],
@@ -846,6 +915,7 @@ mod tests {
             },
         };
         assert_eq!(stats.interval_ms, 1000);
+        assert_eq!(stats.elapsed_ms, 1000);
         assert!(stats.net.is_empty());
     }
 
@@ -880,6 +950,7 @@ mod tests {
         let stats = MonitorStats {
             timestamp_ms: 0,
             interval_ms: 1000,
+            elapsed_ms: 1000,
             uptime_secs: 0,
             cpu_usage_total: 0.0,
             cpu_usage_per_core: vec![0.0],
@@ -944,6 +1015,17 @@ mod tests {
             ),
             Some(0.0),
         );
+    }
+
+    #[test]
+    fn net_rate_uses_measured_elapsed_not_configured_interval() {
+        // 1s 档实际隔了 1040ms：1000 字节应按 1040ms 而非 1000ms 换算，读数才不会偏高
+        let measured = bytes_per_sec(1000, Duration::from_millis(1040));
+        assert!((measured - 1000.0 / 1.04).abs() < 1e-9);
+        // 切档首帧：5s 档累积的 5000 字节按真实 5000ms 换算，不会冒出 5 倍尖峰
+        assert!((bytes_per_sec(5000, Duration::from_secs(5)) - 1000.0).abs() < 1e-9);
+        // 首帧无基线，间隔为 0 时按 1ms 兜底，不得产生 NaN/inf
+        assert!(bytes_per_sec(0, Duration::ZERO).is_finite());
     }
 
     #[test]

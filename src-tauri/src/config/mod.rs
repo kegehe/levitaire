@@ -16,6 +16,10 @@ pub struct AiConfig {
     /// API 类型："anthropic" 或 "openai"（兼容 OpenAI API 格式的第三方服务）
     #[serde(default = "default_api_type")]
     pub api_type: String,
+    /// 单次响应的输出上限（token）。0 表示自动：按输入长度估算并夹在合理区间内，
+    /// OpenAI 兼容服务在自动模式下交给服务端按模型上限决定。
+    #[serde(default)]
+    pub max_tokens: u32,
 }
 
 fn default_api_type() -> String {
@@ -53,6 +57,7 @@ impl Default for AiConfig {
             base_url: String::from("https://api.anthropic.com"),
             model: String::from("claude-sonnet-5"),
             api_type: default_api_type(),
+            max_tokens: 0,
         }
     }
 }
@@ -691,7 +696,22 @@ impl ConfigManager {
             .lock()
             .map_err(|e| format!("获取配置锁失败: {}", e))?
             .clone();
+        let wrote_new_key = self.write_config_to_disk(&mut config_to_save)?;
+        if wrote_new_key {
+            // 新密文已落盘，内存中的「启动时解密失败」标记必须一起复位：
+            // 它只对旧密文成立，否则用户随后清空 Key 时会被误判成
+            // 「解密失败、不能清」，旧 Key 重启后又会被恢复。
+            if let Ok(mut config) = self.config.lock() {
+                config.api_key_decrypt_failed = false;
+            }
+        }
+        crate::utils::logger::log("config", "配置文件保存成功");
+        Ok(())
+    }
 
+    /// 在持有配置保存锁的前提下，加密 API Key 并把配置原子写入磁盘。
+    /// 返回本次是否写入了新的密文（用于成功落盘后复位解密失败标记）。
+    fn write_config_to_disk(&self, config_to_save: &mut AppConfig) -> Result<bool, String> {
         // 本次是否写入了新的密文（用户填了非空 Key）。落盘成功后要同步复位
         // 内存里的解密失败标记，否则同一次会话里后续的清空操作会被误判。
         let mut wrote_new_key = false;
@@ -739,16 +759,7 @@ impl ConfigManager {
             let _ = fs::remove_file(&temp_path);
             return Err(format!("替换配置文件失败: {}", e));
         }
-        if wrote_new_key {
-            // 新密文已落盘，内存中的「启动时解密失败」标记必须一起复位：
-            // 它只对旧密文成立，否则用户随后清空 Key 时会被误判成
-            // 「解密失败、不能清」，旧 Key 重启后又会被恢复。
-            if let Ok(mut config) = self.config.lock() {
-                config.api_key_decrypt_failed = false;
-            }
-        }
-        crate::utils::logger::log("config", "配置文件保存成功");
-        Ok(())
+        Ok(wrote_new_key)
     }
 
     /// 获取 AI 配置的快照
@@ -759,16 +770,64 @@ impl ConfigManager {
             .map(|c| c.ai.clone())
     }
 
-    /// 更新 AI 配置
-    pub fn update_ai_config(&self, new_ai_config: AiConfig) -> Result<(), String> {
-        {
-            let mut config = self
-                .config
-                .lock()
-                .map_err(|e| format!("获取配置锁失败: {}", e))?;
-            config.ai = new_ai_config;
+    /// 更新 AI 配置：在同一把保存锁内完成「准备候选配置 → 落盘 → 提交内存」，
+    /// 落盘失败时内存不变。成功时返回被替换的旧配置。
+    pub fn update_ai_config(&self, new_ai_config: AiConfig) -> Result<AiConfig, String> {
+        self.ensure_writable()?;
+        let _save_guard = config_save_lock()
+            .lock()
+            .map_err(|e| format!("获取配置保存锁失败: {}", e))?;
+        let mut candidate = self
+            .config
+            .lock()
+            .map_err(|e| format!("获取配置锁失败: {}", e))?
+            .clone();
+        let previous = candidate.ai.clone();
+        candidate.ai = new_ai_config.clone();
+        let wrote_new_key = self.write_config_to_disk(&mut candidate)?;
+        let mut config = self
+            .config
+            .lock()
+            .map_err(|e| format!("获取配置锁失败: {}", e))?;
+        config.ai = new_ai_config;
+        if wrote_new_key {
+            config.api_key_decrypt_failed = false;
         }
-        self.save_config()
+        drop(config);
+        crate::utils::logger::log("config", "配置文件保存成功");
+        Ok(previous)
+    }
+
+    /// 条件回滚 AI 配置：仅当当前配置仍是 `expected` 时才写回 `previous`，
+    /// 避免覆盖并发期间更新的配置。返回是否实际执行了回滚。
+    pub fn restore_ai_config_if_unchanged(
+        &self,
+        expected: &AiConfig,
+        previous: AiConfig,
+    ) -> Result<bool, String> {
+        self.ensure_writable()?;
+        let _save_guard = config_save_lock()
+            .lock()
+            .map_err(|e| format!("获取配置保存锁失败: {}", e))?;
+        let mut candidate = self
+            .config
+            .lock()
+            .map_err(|e| format!("获取配置锁失败: {}", e))?
+            .clone();
+        if candidate.ai != *expected {
+            return Ok(false);
+        }
+        candidate.ai = previous.clone();
+        let wrote_new_key = self.write_config_to_disk(&mut candidate)?;
+        let mut config = self
+            .config
+            .lock()
+            .map_err(|e| format!("获取配置锁失败: {}", e))?;
+        config.ai = previous;
+        if wrote_new_key {
+            config.api_key_decrypt_failed = false;
+        }
+        Ok(true)
     }
 
     pub fn get_theme_preferences(&self) -> Result<ThemePreferences, String> {
@@ -2504,6 +2563,7 @@ mod tests {
             base_url: "https://api.openai.com".to_string(),
             model: "gpt-4".to_string(),
             api_type: "openai".to_string(),
+            max_tokens: 4096,
         };
         let json = serde_json::to_string(&config).unwrap();
         let decoded: AiConfig = serde_json::from_str(&json).unwrap();
@@ -2516,6 +2576,8 @@ mod tests {
         let json = r#"{"api_key":"","base_url":"https://api.anthropic.com","model":"claude-3"}"#;
         let config: AiConfig = serde_json::from_str(json).unwrap();
         assert_eq!(config.api_type, "anthropic");
+        // 旧配置没有 max_tokens：必须回落到自动（0），而不是某个截断值
+        assert_eq!(config.max_tokens, 0);
     }
 
     #[test]
@@ -2599,6 +2661,7 @@ mod tests {
             base_url: "https://api.anthropic.com".to_string(),
             model: "claude-3".to_string(),
             api_type: "anthropic".to_string(),
+            max_tokens: 0,
         };
         manager.update_ai_config(api_config).unwrap();
 
@@ -3429,6 +3492,44 @@ mod tests {
             after,
             "原配置文件不得被默认值覆盖"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// AI 配置落盘失败时不得改变内存配置，否则运行中的请求会发往未保存的新地址。
+    #[test]
+    fn test_update_ai_config_rolls_back_when_save_fails() {
+        let tmp = std::env::temp_dir().join(format!(
+            "levitaire_test_ai_rollback_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let _ = std::fs::create_dir_all(&tmp);
+        let config_path = tmp.join("config.json");
+
+        let manager = ConfigManager::from_path(config_path.clone());
+        let original = manager.get_ai_config().unwrap();
+        let mut updated = original.clone();
+        updated.base_url = "http://127.0.0.1:2".to_string();
+
+        // 用目录占位原文件，让临时文件替换必然失败。
+        std::fs::remove_file(&config_path).unwrap();
+        std::fs::create_dir_all(&config_path).unwrap();
+
+        assert!(
+            manager.update_ai_config(updated.clone()).is_err(),
+            "落盘失败必须返回错误"
+        );
+        assert_eq!(
+            manager.get_ai_config().unwrap(),
+            original,
+            "保存失败后内存配置必须保持原值"
+        );
+
+        // 解除写盘限制后重试，新配置才应生效。
+        std::fs::remove_dir_all(&config_path).unwrap();
+        manager.update_ai_config(updated.clone()).unwrap();
+        assert_eq!(manager.get_ai_config().unwrap(), updated);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

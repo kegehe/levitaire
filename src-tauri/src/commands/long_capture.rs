@@ -402,6 +402,7 @@ pub async fn save_long_capture(app: tauri::AppHandle, result_id: u64) -> Result<
             "long_screenshot",
             "png",
         );
+        super::ensure_outside_recording_temp(&path)?;
         return tokio::task::spawn_blocking(move || {
             let bytes = crate::scroll_capture::encode_png_direct(&bgra, width, height)?;
             std::fs::write(path, bytes).map_err(|e| format!("写入长截图失败: {e}"))?;
@@ -425,6 +426,7 @@ pub async fn save_long_capture(app: tauri::AppHandle, result_id: u64) -> Result<
         let bytes = crate::scroll_capture::encode_png_direct(&bgra, width, height)?;
         match dialog.save_file() {
             Some(path) => {
+                super::ensure_outside_recording_temp(&path)?;
                 std::fs::write(path, bytes).map_err(|e| format!("写入长截图失败: {e}"))?;
                 Ok(true)
             }

@@ -6,7 +6,6 @@ import { emit, listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import Icon from "./Icon";
 import type { IconName } from "./Icon";
-import { AiConfig } from "../types";
 import {
   TOOLBAR_FEATURES,
   DEFAULT_FEATURE_IDS,
@@ -69,29 +68,6 @@ import {
   type VoiceInfo,
 } from "../constants/ttsConfig";
 import {
-  DEFAULT_SYSTEM_MONITOR_CONFIG,
-  MONITOR_INTERVAL_OPTIONS,
-  MONITOR_LAYOUT_OPTIONS,
-  fetchSystemMonitorConfig,
-  normalizeSystemMonitorConfig,
-  saveSystemMonitorConfig,
-  type SystemMonitorConfig,
-  type SystemMonitorDisplayMode,
-  type SystemMonitorLayout,
-} from "../constants/systemMonitorConfig";
-import {
-  DEFAULT_POMODORO_CONFIG,
-  POMODORO_WORK_OPTIONS,
-  POMODORO_SHORT_BREAK_OPTIONS,
-  POMODORO_LONG_BREAK_OPTIONS,
-  POMODORO_ROUNDS_OPTIONS,
-  POMODORO_NOTIFY_SOUND_OPTIONS,
-  fetchPomodoroConfig,
-  savePomodoroConfig,
-  type PomodoroConfig,
-  type PomodoroNotifySound,
-} from "../constants/pomodoroConfig";
-import {
   DEFAULT_RECORDING_CONFIG,
   GIF_FPS_OPTION_ITEMS,
   VIDEO_FPS_OPTION_ITEMS,
@@ -141,6 +117,14 @@ import {
   readSketchHistoryLimit,
   writeSketchHistoryLimit,
 } from "../constants/sketchConfig";
+import { useAiSettings } from "./settings/useAiSettings";
+import { useTodoSettings } from "./settings/useTodoSettings";
+import { useTimerSettings } from "./settings/useTimerSettings";
+import { useMonitorSettings } from "./settings/useMonitorSettings";
+import AiSettingsPanel from "./settings/AiSettingsPanel";
+import TodoSettingsPanel from "./settings/TodoSettingsPanel";
+import TimerSettingsPanel from "./settings/TimerSettingsPanel";
+import MonitorSettingsPanel from "./settings/MonitorSettingsPanel";
 
 /** 设置页左侧菜单项定义 */
 const SYSTEM_SETTINGS_TABS = [
@@ -334,14 +318,15 @@ function Settings() {
   };
 
   // AI 配置
-  const [aiConfig, setAiConfig] = useState<AiConfig>({
-    api_key: "",
-    base_url: "https://api.anthropic.com",
-    model: "claude-sonnet-5",
-    api_type: "anthropic",
-  });
-  const [showApiKey, setShowApiKey] = useState(false);
-  const [aiSaveStatus, setAiSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
+  const {
+    aiConfig,
+    setAiConfig,
+    showApiKey,
+    setShowApiKey,
+    aiSaveStatus,
+    loadAiConfig,
+    handleSaveAiConfig,
+  } = useAiSettings();
 
   // 工具栏功能配置（默认全量，挂载后从后端异步加载）
   const [enabledFeatures, setEnabledFeaturesState] = useState<string[]>(DEFAULT_FEATURE_IDS);
@@ -416,22 +401,26 @@ function Settings() {
   );
 
   // 系统监控配置
-  const [systemMonitorConfig, setSystemMonitorConfig] = useState<SystemMonitorConfig>(
-    DEFAULT_SYSTEM_MONITOR_CONFIG,
-  );
-  const [systemMonitorStatus, setSystemMonitorStatus] = useState<"idle" | "saved" | "error">(
-    "idle",
-  );
-  const systemMonitorConfigRef = useRef<SystemMonitorConfig>(DEFAULT_SYSTEM_MONITOR_CONFIG);
-  const systemMonitorSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const systemMonitorSaveVersionRef = useRef(0);
+  const {
+    systemMonitorConfig,
+    systemMonitorStatus,
+    loadMonitorSettings,
+    updateSystemMonitorConfig,
+  } = useMonitorSettings();
 
   // 番茄钟配置
-  const [pomodoroConfig, setPomodoroConfig] = useState<PomodoroConfig>(DEFAULT_POMODORO_CONFIG);
-  const [pomodoroStatus, setPomodoroStatus] = useState<"idle" | "saved" | "error">("idle");
-  const pomodoroConfigRef = useRef<PomodoroConfig>(DEFAULT_POMODORO_CONFIG);
-  const pomodoroSaveQueueRef = useRef<Promise<void>>(Promise.resolve());
-  const pomodoroSaveVersionRef = useRef(0);
+  const {
+    timerRemindersEnabled,
+    setTimerRemindersEnabled,
+    timerReminderSound,
+    setTimerReminderSound,
+    timerLunarEnabled,
+    setTimerLunarEnabled,
+    pomodoroConfig,
+    pomodoroStatus,
+    loadTimerSettings,
+    updatePomodoroConfig,
+  } = useTimerSettings();
 
   // 录屏快捷键
   const [recordingHotkey, setRecordingHotkey] = useState("");
@@ -587,6 +576,23 @@ function Settings() {
     }
   }, []);
 
+  // 待办清单配置
+  const {
+    todoRemindersEnabled,
+    setTodoRemindersEnabled,
+    todoReminderSound,
+    setTodoReminderSound,
+    todoQuickAddHotkey,
+    todoQuickAddRecording,
+    setTodoQuickAddRecording,
+    todoQuickAddStatus,
+    todoQuickAddError,
+    setTodoQuickAddError,
+    loadTodoSettings,
+    handleTodoQuickAddKeyDown,
+    clearTodoQuickAddHotkey,
+  } = useTodoSettings(checkHotkeyConflicts);
+
   // 触发键采集状态（true 表示正在监听用户按下的单键）
   const [qiTriggerRecording, setQiTriggerRecording] = useState(false);
   // 触发键保存/校验错误提示文案
@@ -662,16 +668,7 @@ function Settings() {
   const [settingsAuditConfirm, setSettingsAuditConfirm] = useState(false);
   const [settingsAuditMessage, setSettingsAuditMessage] = useState<string | null>(null);
   const [timerEnabled, setTimerEnabled] = useState(false);
-  const [timerRemindersEnabled, setTimerRemindersEnabled] = useState(true);
-  const [timerReminderSound, setTimerReminderSound] = useState("tone");
-  const [timerLunarEnabled, setTimerLunarEnabled] = useState(true);
   const [todoEnabled, setTodoEnabled] = useState(false);
-  const [todoRemindersEnabled, setTodoRemindersEnabled] = useState(true);
-  const [todoReminderSound, setTodoReminderSound] = useState("tone");
-  const [todoQuickAddHotkey, setTodoQuickAddHotkey] = useState("Ctrl+Alt+T");
-  const [todoQuickAddRecording, setTodoQuickAddRecording] = useState(false);
-  const [todoQuickAddStatus, setTodoQuickAddStatus] = useState<"idle" | "saved" | "error">("idle");
-  const [todoQuickAddError, setTodoQuickAddError] = useState("");
 
   // 悬浮窗默认位置恢复状态（key 为窗口 id：orb / monitor-overlay / time-overlay / todo-overlay）
   const [resetPosStatus, setResetPosStatus] = useState<
@@ -1047,100 +1044,6 @@ function Settings() {
     setTimeout(() => setResetAllStatus("idle"), failed ? 3000 : 1500);
   };
 
-  const updateSystemMonitorConfig = (partial: Partial<SystemMonitorConfig>) => {
-    const previous = systemMonitorConfigRef.current;
-    const next = { ...previous, ...partial };
-    const version = ++systemMonitorSaveVersionRef.current;
-    systemMonitorConfigRef.current = next;
-    setSystemMonitorConfig(next);
-    emit("levitaire-system-monitor-config-changed", next);
-
-    const save = systemMonitorSaveQueueRef.current
-      .catch(() => undefined)
-      .then(() => saveSystemMonitorConfig(next));
-    systemMonitorSaveQueueRef.current = save;
-    void save
-      .then(() => {
-        if (version !== systemMonitorSaveVersionRef.current) return;
-        setSystemMonitorStatus("saved");
-        setTimeout(() => setSystemMonitorStatus("idle"), 1500);
-      })
-      .catch((err) => {
-        if (version !== systemMonitorSaveVersionRef.current) return;
-        console.error("Failed to save system monitor config:", err);
-        systemMonitorConfigRef.current = previous;
-        setSystemMonitorConfig(previous);
-        emit("levitaire-system-monitor-config-changed", previous);
-        setSystemMonitorStatus("error");
-        setTimeout(() => setSystemMonitorStatus("idle"), 3000);
-      });
-  };
-
-  // 监控配置也可能在**监控浮窗**里被改（点标题栏切换「显示样式 / 迷你模式」）。本窗口只在
-  // 进入该页签时读一次后端真值，若不订阅广播就会一直抱着陈旧副本 —— 之后改「刷新间隔」时
-  // `saveSystemMonitorConfig` 是**整份 JSON 回写**，会把用户在浮窗里选的样式静默改回去
-  // （设置页这边显示的还是旧值，用户看不到任何提示）。
-  // ⚠️ 比较必须覆盖**每一个**字段：漏掉 layout 时，"只在浮窗里换了样式"会被当成自己发出的
-  // 回声而跳过，随后任何一次设置页改动都会用旧样式整份回写。
-  useEffect(() => {
-    let disposed = false;
-    const unlisten = listen<SystemMonitorConfig>(
-      "levitaire-system-monitor-config-changed",
-      (event) => {
-        if (disposed) return;
-        const incoming = normalizeSystemMonitorConfig(event.payload);
-        const current = systemMonitorConfigRef.current;
-        // 本窗口自己发出的广播也会回到这里：值与 ref 相同，跳过（别把乐观写入又 setState 一遍）
-        if (
-          incoming.intervalMs === current.intervalMs &&
-          incoming.displayMode === current.displayMode &&
-          incoming.layout === current.layout
-        ) {
-          return;
-        }
-        systemMonitorConfigRef.current = incoming;
-        setSystemMonitorConfig(incoming);
-      },
-    );
-    return () => {
-      disposed = true;
-      unlisten.then((fn) => fn()).catch(() => {});
-    };
-  }, []);
-
-  const updatePomodoroConfig = (partial: Partial<PomodoroConfig>) => {
-    const previous = pomodoroConfigRef.current;
-    const next = { ...previous, ...partial };
-    // 提醒方式变更时同步兼容布尔字段（notifySound），保持两者一致
-    if (partial.notifySoundType !== undefined) {
-      next.notifySound = partial.notifySoundType !== "none";
-    }
-    const version = ++pomodoroSaveVersionRef.current;
-    pomodoroConfigRef.current = next;
-    setPomodoroConfig(next);
-    emit("levitaire-pomodoro-config-changed", next);
-
-    const save = pomodoroSaveQueueRef.current
-      .catch(() => undefined)
-      .then(() => savePomodoroConfig(next));
-    pomodoroSaveQueueRef.current = save;
-    void save
-      .then(() => {
-        if (version !== pomodoroSaveVersionRef.current) return;
-        setPomodoroStatus("saved");
-        setTimeout(() => setPomodoroStatus("idle"), 1500);
-      })
-      .catch((err) => {
-        if (version !== pomodoroSaveVersionRef.current) return;
-        console.error("Failed to save pomodoro config:", err);
-        pomodoroConfigRef.current = previous;
-        setPomodoroConfig(previous);
-        emit("levitaire-pomodoro-config-changed", previous);
-        setPomodoroStatus("error");
-        setTimeout(() => setPomodoroStatus("idle"), 3000);
-      });
-  };
-
   useEffect(() => {
     let cancelled = false;
     loadThemePreferences().then((preferences) => {
@@ -1280,9 +1183,7 @@ function Settings() {
         refreshAutoStartStatus();
         break;
       case "ai":
-        invoke<AiConfig>("get_ai_config")
-          .then((config) => setAiConfig(config))
-          .catch((err) => console.error("Failed to load AI config:", err));
+        loadAiConfig();
         break;
       case "screenshot":
         void Promise.allSettled([
@@ -1423,47 +1324,13 @@ function Settings() {
         break;
       case "monitor":
         // 工具启用/自动打开状态由进入页签时的快照刷新统一处理（见 refreshToolEnableSnapshot）
-        fetchSystemMonitorConfig()
-          .then((config) => {
-            if (systemMonitorSaveVersionRef.current === 0) {
-              systemMonitorConfigRef.current = config;
-              setSystemMonitorConfig(config);
-            }
-          })
-          .catch(() => {});
+        loadMonitorSettings();
         break;
       case "timer":
-        void Promise.allSettled([
-          invoke<boolean>("get_timer_reminders_enabled"),
-          invoke<string>("get_timer_reminder_sound"),
-          invoke<boolean>("get_timer_lunar_enabled"),
-        ]).then(([reminders, sound, lunar]) => {
-          if (reminders.status === "fulfilled") setTimerRemindersEnabled(reminders.value);
-          if (sound.status === "fulfilled") {
-            setTimerReminderSound(sound.value === "none" ? "none" : "tone");
-          }
-          if (lunar.status === "fulfilled") setTimerLunarEnabled(lunar.value);
-        });
-        // 番茄钟已并入时间工具：配置跟随同一页签一起拉取
-        fetchPomodoroConfig()
-          .then((config) => {
-            if (pomodoroSaveVersionRef.current === 0) {
-              pomodoroConfigRef.current = config;
-              setPomodoroConfig(config);
-            }
-          })
-          .catch(() => {});
+        loadTimerSettings();
         break;
       case "todo":
-        void Promise.allSettled([
-          invoke<boolean>("get_todo_reminders_enabled"),
-          invoke<string>("get_todo_reminder_sound"),
-          invoke<string>("get_todo_quick_add_hotkey"),
-        ]).then(([reminders, sound, quickAdd]) => {
-          if (reminders.status === "fulfilled") setTodoRemindersEnabled(reminders.value);
-          if (sound.status === "fulfilled") setTodoReminderSound(sound.value);
-          if (quickAdd.status === "fulfilled") setTodoQuickAddHotkey(quickAdd.value);
-        });
+        loadTodoSettings();
         break;
       case "toolbar":
         void Promise.allSettled([
@@ -1497,7 +1364,14 @@ function Settings() {
         });
         break;
     }
-  }, [activeTab, refreshAutoStartStatus]);
+  }, [
+    activeTab,
+    refreshAutoStartStatus,
+    loadAiConfig,
+    loadMonitorSettings,
+    loadTimerSettings,
+    loadTodoSettings,
+  ]);
 
   // 看门狗状态来自**长驻后台任务**：周期检查（以及「立即检查」）跑完都会推一条全量快照。
   // 只在进页签时读一次的话，设置页一直开着也看不到新的「上次检查 / 告警 / 最近错误」，
@@ -1725,54 +1599,6 @@ function Settings() {
       setHotkeyError(String(err));
       setTimeout(() => setHotkeyStatus("idle"), 3000);
     }
-  };
-
-  const saveTodoQuickAddHotkey = async (hotkey: string) => {
-    const previous = todoQuickAddHotkey;
-    setTodoQuickAddHotkey(hotkey);
-    try {
-      await invoke("set_todo_quick_add_hotkey", { hotkey });
-      void checkHotkeyConflicts();
-      setTodoQuickAddStatus("saved");
-      setTodoQuickAddError("");
-      setTimeout(() => setTodoQuickAddStatus("idle"), 2000);
-    } catch (error) {
-      setTodoQuickAddHotkey(previous);
-      setTodoQuickAddStatus("error");
-      setTodoQuickAddError(String(error));
-    }
-  };
-
-  const handleTodoQuickAddKeyDown = (event: React.KeyboardEvent) => {
-    if (!todoQuickAddRecording) return;
-    event.preventDefault();
-    const modifiers: string[] = [];
-    if (event.ctrlKey) modifiers.push("Ctrl");
-    if (event.altKey) modifiers.push("Alt");
-    if (event.shiftKey) modifiers.push("Shift");
-    if (event.metaKey) modifiers.push("Win");
-    if (["Control", "Alt", "Shift", "Meta"].includes(event.key)) return;
-    if (event.key === "Escape") {
-      setTodoQuickAddRecording(false);
-      return;
-    }
-    const isFKey = /^F([1-9]|1[0-2])$/.test(event.key);
-    if (modifiers.length === 0 && !isFKey) {
-      setTodoQuickAddError("快捷键需包含修饰键，或使用 F1-F12");
-      return;
-    }
-    const mainKey = isFKey ? event.key : event.key.length === 1 ? event.key.toUpperCase() : "";
-    if (!mainKey) {
-      setTodoQuickAddError("不支持的按键");
-      return;
-    }
-    setTodoQuickAddRecording(false);
-    setTodoQuickAddError("");
-    void saveTodoQuickAddHotkey([...modifiers, mainKey].join("+"));
-  };
-
-  const clearTodoQuickAddHotkey = () => {
-    void saveTodoQuickAddHotkey("");
   };
 
   const handleRecordingHotkeyKeyDown = (e: React.KeyboardEvent) => {
@@ -2631,19 +2457,6 @@ function Settings() {
       pinBorderWidthRef.current = persisted;
       setPinBorderWidth(persisted);
       setPinBorderStatus("error");
-    }
-  };
-
-  const handleSaveAiConfig = async () => {
-    setAiSaveStatus("saving");
-    try {
-      await invoke("update_ai_config", { newConfig: aiConfig });
-      setAiSaveStatus("saved");
-      setTimeout(() => setAiSaveStatus("idle"), 2000);
-    } catch (err) {
-      console.error("Failed to save AI config:", err);
-      setAiSaveStatus("error");
-      setTimeout(() => setAiSaveStatus("idle"), 3000);
     }
   };
 
@@ -4190,9 +4003,7 @@ function Settings() {
                         立即检查
                       </button>
                     </div>
-                    {watchNotice && (
-                      <span className="settings-hint">{watchNotice}</span>
-                    )}
+                    {watchNotice && <span className="settings-hint">{watchNotice}</span>}
                     {watchError && (
                       <span className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
                         {watchError}
@@ -4203,7 +4014,6 @@ function Settings() {
                         当前有 {watchStatus.alerts.length} 条失控告警，可在清理面板查看
                       </span>
                     )}
-
                   </div>
                 </>
               )}
@@ -4245,429 +4055,59 @@ function Settings() {
 
           {/* ── 系统监控 ──────────────────────────────────── */}
           {activeTab === "monitor" && (
-            <>
-              <h2 className="settings-panel-title">系统监控</h2>
-              <p className="settings-panel-desc">
-                配置监控悬浮窗的数据刷新频率、显示模式与显示样式（四套样式也可以在浮窗标题栏上一键轮换）。
-              </p>
-              <div className="settings-item">
-                <label
-                  className={`settings-checkbox-label${systemMonitorEnabled ? "" : " is-disabled"}`}
-                >
-                  <input
-                    type="checkbox"
-                    checked={autostartIds.includes("system-monitor")}
-                    disabled={!autostartLoaded || !systemMonitorEnabled}
-                    onChange={() => handleToggleToolAutostart("system-monitor")}
-                  />
-                  <span>启动时自动打开</span>
-                </label>
-                {!autostartLoaded && <span className="settings-hint">正在读取配置…</span>}
-                {autostartLoaded && !systemMonitorEnabled && (
-                  <span className="settings-hint">该工具未启用，需先在悬浮球面板中启用</span>
-                )}
-                {autostartError && (
-                  <span className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
-                    设置失败
-                  </span>
-                )}
-              </div>
-              <div className="settings-item settings-row">
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-monitor-interval">
-                    刷新间隔
-                  </label>
-                  <select
-                    id="settings-monitor-interval"
-                    value={systemMonitorConfig.intervalMs}
-                    onChange={(e) =>
-                      updateSystemMonitorConfig({ intervalMs: Number(e.target.value) })
-                    }
-                    className="settings-select"
-                  >
-                    {MONITOR_INTERVAL_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-monitor-display-mode">
-                    显示模式
-                  </label>
-                  <select
-                    id="settings-monitor-display-mode"
-                    value={systemMonitorConfig.displayMode}
-                    onChange={(e) =>
-                      updateSystemMonitorConfig({
-                        displayMode: e.target.value as SystemMonitorDisplayMode,
-                      })
-                    }
-                    className="settings-select"
-                  >
-                    <option value="full">标准</option>
-                    <option value="mini">迷你</option>
-                  </select>
-                </div>
-              </div>
-              {/* 显示样式：只在标准模式下生效（mini 是固定形态）。也可以直接点浮窗标题栏的
-                  样式按钮轮换，两条路径写的是同一份配置、都会广播。 */}
-              <div className="settings-item settings-row">
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-monitor-layout">
-                    显示样式
-                  </label>
-                  <select
-                    id="settings-monitor-layout"
-                    value={systemMonitorConfig.layout}
-                    disabled={systemMonitorConfig.displayMode === "mini"}
-                    onChange={(e) =>
-                      updateSystemMonitorConfig({ layout: e.target.value as SystemMonitorLayout })
-                    }
-                    className="settings-select"
-                  >
-                    {MONITOR_LAYOUT_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <span className="settings-hint">
-                  {systemMonitorConfig.displayMode === "mini"
-                    ? "迷你模式形态固定，切回标准后生效"
-                    : MONITOR_LAYOUT_OPTIONS.find(
-                        (option) => option.value === systemMonitorConfig.layout,
-                      )?.hint}
-                </span>
-              </div>
-              {systemMonitorStatus === "saved" && <p className="settings-hint">已保存</p>}
-              {systemMonitorStatus === "error" && (
-                <p className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
-                  保存失败，请重试
-                </p>
-              )}
-            </>
+            <MonitorSettingsPanel
+              systemMonitorEnabled={systemMonitorEnabled}
+              autostartIds={autostartIds}
+              autostartLoaded={autostartLoaded}
+              autostartError={autostartError}
+              onToggleAutostart={handleToggleToolAutostart}
+              systemMonitorConfig={systemMonitorConfig}
+              systemMonitorStatus={systemMonitorStatus}
+              updateSystemMonitorConfig={updateSystemMonitorConfig}
+            />
           )}
 
           {/* ── 时间工具（时钟 / 倒计时 / 番茄钟 / 秒表 / 日历） ──── */}
           {activeTab === "timer" && (
-            <>
-              <h2 className="settings-panel-title">时间工具</h2>
-              <p className="settings-panel-desc">管理时钟、倒计时、番茄钟、秒表和日历悬浮工具。</p>
-              <div className="settings-item">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={timerRemindersEnabled}
-                    onChange={(event) => {
-                      const value = event.target.checked;
-                      setTimerRemindersEnabled(value);
-                      invoke("set_timer_reminders_enabled", { enabled: value }).catch(() =>
-                        setTimerRemindersEnabled(!value),
-                      );
-                    }}
-                  />
-                  <span>启用倒计时提醒</span>
-                </label>
-              </div>
-              <div className="settings-item">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={timerLunarEnabled}
-                    onChange={(event) => {
-                      const value = event.target.checked;
-                      setTimerLunarEnabled(value);
-                      invoke("set_timer_lunar_enabled", { enabled: value }).catch(() =>
-                        setTimerLunarEnabled(!value),
-                      );
-                    }}
-                  />
-                  <span>显示农历日期</span>
-                </label>
-              </div>
-              <div className="settings-item settings-row">
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-timer-sound">
-                    提醒声音
-                  </label>
-                  <select
-                    id="settings-timer-sound"
-                    className="settings-select"
-                    value={timerReminderSound}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      setTimerReminderSound(value);
-                      invoke("set_timer_reminder_sound", { sound: value }).catch(() =>
-                        setTimerReminderSound(timerReminderSound),
-                      );
-                    }}
-                  >
-                    <option value="tone">提示音</option>
-                    <option value="none">静音</option>
-                  </select>
-                </div>
-              </div>
-              <div className="settings-item">
-                <label className={`settings-checkbox-label${timerEnabled ? "" : " is-disabled"}`}>
-                  <input
-                    type="checkbox"
-                    checked={autostartIds.includes("timer")}
-                    disabled={!autostartLoaded || !timerEnabled}
-                    onChange={() => handleToggleToolAutostart("timer")}
-                  />
-                  <span>启动时自动打开</span>
-                </label>
-                {!autostartLoaded && <span className="settings-hint">正在读取配置…</span>}
-                {autostartLoaded && !timerEnabled && (
-                  <span className="settings-hint">请先在悬浮球面板中启用时间工具</span>
-                )}
-                {autostartError && (
-                  <span className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
-                    设置失败
-                  </span>
-                )}
-              </div>
-              <div className="settings-item">
-                <span className="settings-hint">
-                  倒计时结束时会播放提示音并发送系统通知；计时器状态会在应用重启后恢复。
-                </span>
-              </div>
-
-              <h3 className="settings-subsection-title">番茄钟</h3>
-              <p className="settings-panel-desc">
-                番茄钟是时间工具里的一个页签，计时在后端持续运行，隐藏窗口不会中断专注。
-              </p>
-              <div className="settings-item settings-row">
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-pomodoro-work">
-                    专注时长
-                  </label>
-                  <select
-                    id="settings-pomodoro-work"
-                    value={pomodoroConfig.workMinutes}
-                    onChange={(e) => updatePomodoroConfig({ workMinutes: Number(e.target.value) })}
-                    className="settings-select"
-                  >
-                    {POMODORO_WORK_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-pomodoro-short">
-                    短休息
-                  </label>
-                  <select
-                    id="settings-pomodoro-short"
-                    value={pomodoroConfig.shortBreakMinutes}
-                    onChange={(e) =>
-                      updatePomodoroConfig({ shortBreakMinutes: Number(e.target.value) })
-                    }
-                    className="settings-select"
-                  >
-                    {POMODORO_SHORT_BREAK_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="settings-item settings-row">
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-pomodoro-long">
-                    长休息
-                  </label>
-                  <select
-                    id="settings-pomodoro-long"
-                    value={pomodoroConfig.longBreakMinutes}
-                    onChange={(e) =>
-                      updatePomodoroConfig({ longBreakMinutes: Number(e.target.value) })
-                    }
-                    className="settings-select"
-                  >
-                    {POMODORO_LONG_BREAK_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-pomodoro-rounds">
-                    长休息间隔
-                  </label>
-                  <select
-                    id="settings-pomodoro-rounds"
-                    value={pomodoroConfig.roundsBeforeLongBreak}
-                    onChange={(e) =>
-                      updatePomodoroConfig({ roundsBeforeLongBreak: Number(e.target.value) })
-                    }
-                    className="settings-select"
-                  >
-                    {POMODORO_ROUNDS_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              <div className="settings-item">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={pomodoroConfig.autoStartNext}
-                    onChange={(e) => updatePomodoroConfig({ autoStartNext: e.target.checked })}
-                  />
-                  <span>到点自动开始下一阶段</span>
-                </label>
-              </div>
-              <div className="settings-item settings-row">
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-pomodoro-notify">
-                    到点提醒
-                  </label>
-                  <select
-                    id="settings-pomodoro-notify"
-                    value={pomodoroConfig.notifySoundType}
-                    onChange={(e) =>
-                      updatePomodoroConfig({
-                        notifySoundType: e.target.value as PomodoroNotifySound,
-                      })
-                    }
-                    className="settings-select"
-                  >
-                    {POMODORO_NOTIFY_SOUND_OPTIONS.map((option) => (
-                      <option key={option.value} value={option.value}>
-                        {option.label}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-              {pomodoroStatus === "saved" && <p className="settings-hint">已保存</p>}
-              {pomodoroStatus === "error" && (
-                <p className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
-                  保存失败，请重试
-                </p>
-              )}
-            </>
+            <TimerSettingsPanel
+              timerEnabled={timerEnabled}
+              autostartIds={autostartIds}
+              autostartLoaded={autostartLoaded}
+              autostartError={autostartError}
+              onToggleAutostart={handleToggleToolAutostart}
+              timerRemindersEnabled={timerRemindersEnabled}
+              setTimerRemindersEnabled={setTimerRemindersEnabled}
+              timerReminderSound={timerReminderSound}
+              setTimerReminderSound={setTimerReminderSound}
+              timerLunarEnabled={timerLunarEnabled}
+              setTimerLunarEnabled={setTimerLunarEnabled}
+              pomodoroConfig={pomodoroConfig}
+              pomodoroStatus={pomodoroStatus}
+              updatePomodoroConfig={updatePomodoroConfig}
+            />
           )}
 
           {activeTab === "todo" && (
-            <>
-              <h2 className="settings-panel-title">待办清单</h2>
-              <p className="settings-panel-desc">管理待办悬浮窗和任务提醒。</p>
-              <div className="settings-item">
-                <label className={`settings-checkbox-label${todoEnabled ? "" : " is-disabled"}`}>
-                  <input
-                    type="checkbox"
-                    checked={autostartIds.includes("todo")}
-                    disabled={!autostartLoaded || !todoEnabled}
-                    onChange={() => handleToggleToolAutostart("todo")}
-                  />
-                  <span>启动时自动打开</span>
-                </label>
-                {!autostartLoaded && <span className="settings-hint">正在读取配置…</span>}
-                {autostartLoaded && !todoEnabled && (
-                  <span className="settings-hint">请先在悬浮球面板中启用待办清单</span>
-                )}
-                {autostartError && (
-                  <span className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
-                    设置失败
-                  </span>
-                )}
-              </div>
-              <div className="settings-item">
-                <label className="settings-checkbox-label">
-                  <input
-                    type="checkbox"
-                    checked={todoRemindersEnabled}
-                    onChange={(event) => {
-                      const value = event.target.checked;
-                      setTodoRemindersEnabled(value);
-                      invoke("set_todo_reminders_enabled", { enabled: value }).catch(() =>
-                        setTodoRemindersEnabled(!value),
-                      );
-                    }}
-                  />
-                  <span>启用任务提醒</span>
-                </label>
-              </div>
-              <div className="settings-item settings-row">
-                <div className="settings-inline-group">
-                  <label className="settings-label" htmlFor="settings-todo-sound">
-                    提醒声音
-                  </label>
-                  <select
-                    id="settings-todo-sound"
-                    className="settings-select"
-                    value={todoReminderSound}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      setTodoReminderSound(value);
-                      invoke("set_todo_reminder_sound", { sound: value }).catch(() =>
-                        setTodoReminderSound(todoReminderSound),
-                      );
-                    }}
-                  >
-                    <option value="tone">提示音</option>
-                    <option value="none">静音</option>
-                  </select>
-                </div>
-              </div>
-              <div className="settings-item">
-                <label className="settings-label" htmlFor="settings-todo-quick-add-hotkey">
-                  快速添加快捷键
-                </label>
-                <div className="settings-inline-group">
-                  <input
-                    id="settings-todo-quick-add-hotkey"
-                    type="text"
-                    value={todoQuickAddRecording ? "按下组合键…" : todoQuickAddHotkey}
-                    readOnly
-                    placeholder="点击设置快捷键"
-                    onFocus={() => {
-                      setTodoQuickAddRecording(true);
-                      setTodoQuickAddError("");
-                    }}
-                    onBlur={() => setTodoQuickAddRecording(false)}
-                    onKeyDown={handleTodoQuickAddKeyDown}
-                    className="settings-input"
-                    style={{ width: 180 }}
-                  />
-                  {todoQuickAddHotkey && (
-                    <button
-                      className="settings-toggle-btn"
-                      onClick={clearTodoQuickAddHotkey}
-                      title="清除快捷键"
-                      aria-label="清除快捷键"
-                    >
-                      <Icon name="X" size={16} />
-                    </button>
-                  )}
-                  {renderHotkeyConflict("todo-quick-add")}
-                  {todoQuickAddStatus === "saved" && <span className="settings-hint">已保存</span>}
-                  {todoQuickAddStatus === "error" && (
-                    <span className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
-                      保存失败
-                    </span>
-                  )}
-                </div>
-                <p className="settings-hint">在任意应用中唤起待办并聚焦新任务输入框。</p>
-                {todoQuickAddError && (
-                  <p className="settings-hint" style={{ color: "var(--color-danger-fg)" }}>
-                    {todoQuickAddError}
-                  </p>
-                )}
-              </div>
-            </>
+            <TodoSettingsPanel
+              todoEnabled={todoEnabled}
+              autostartIds={autostartIds}
+              autostartLoaded={autostartLoaded}
+              autostartError={autostartError}
+              onToggleAutostart={handleToggleToolAutostart}
+              todoRemindersEnabled={todoRemindersEnabled}
+              setTodoRemindersEnabled={setTodoRemindersEnabled}
+              todoReminderSound={todoReminderSound}
+              setTodoReminderSound={setTodoReminderSound}
+              todoQuickAddHotkey={todoQuickAddHotkey}
+              todoQuickAddRecording={todoQuickAddRecording}
+              setTodoQuickAddRecording={setTodoQuickAddRecording}
+              todoQuickAddStatus={todoQuickAddStatus}
+              todoQuickAddError={todoQuickAddError}
+              setTodoQuickAddError={setTodoQuickAddError}
+              onTodoQuickAddKeyDown={handleTodoQuickAddKeyDown}
+              onClearTodoQuickAddHotkey={clearTodoQuickAddHotkey}
+              renderHotkeyConflict={renderHotkeyConflict}
+            />
           )}
 
           {/* ── 工具栏 ────────────────────────────────────── */}
@@ -4976,112 +4416,14 @@ function Settings() {
 
           {/* ── AI 配置 ────────────────────────────────────── */}
           {activeTab === "ai" && (
-            <>
-              <h2 className="settings-panel-title">AI 配置</h2>
-              <div className="settings-item">
-                <label className="settings-label" htmlFor="settings-api-type">
-                  API 类型
-                </label>
-                <select
-                  id="settings-api-type"
-                  value={aiConfig.api_type}
-                  onChange={(e) => {
-                    const newType = e.target.value;
-                    setAiConfig((prev) => {
-                      const updated = { ...prev, api_type: newType };
-                      if (newType === "openai" && prev.base_url === "https://api.anthropic.com") {
-                        updated.base_url = "https://api.openai.com";
-                      } else if (
-                        newType === "anthropic" &&
-                        prev.base_url === "https://api.openai.com"
-                      ) {
-                        updated.base_url = "https://api.anthropic.com";
-                      }
-                      return updated;
-                    });
-                  }}
-                  className="settings-select"
-                >
-                  <option value="anthropic">Anthropic</option>
-                  <option value="openai">OpenAI 兼容</option>
-                </select>
-              </div>
-              <div className="settings-item">
-                <label className="settings-label" htmlFor="settings-api-key">
-                  API Key
-                </label>
-                <div className="settings-input-group">
-                  <input
-                    id="settings-api-key"
-                    type={showApiKey ? "text" : "password"}
-                    value={aiConfig.api_key}
-                    onChange={(e) => setAiConfig({ ...aiConfig, api_key: e.target.value })}
-                    placeholder="输入 API Key"
-                    className="settings-input"
-                    autoComplete="off"
-                  />
-                  <button
-                    className="settings-toggle-btn"
-                    onClick={() => setShowApiKey(!showApiKey)}
-                    title={showApiKey ? "隐藏" : "显示"}
-                    aria-label={showApiKey ? "隐藏 API Key" : "显示 API Key"}
-                  >
-                    <Icon name={showApiKey ? "EyeOff" : "Eye"} size={16} />
-                  </button>
-                </div>
-              </div>
-              <div className="settings-item">
-                <label className="settings-label" htmlFor="settings-base-url">
-                  Base URL
-                </label>
-                <input
-                  id="settings-base-url"
-                  type="text"
-                  value={aiConfig.base_url}
-                  onChange={(e) => setAiConfig({ ...aiConfig, base_url: e.target.value })}
-                  placeholder="https://api.anthropic.com"
-                  className="settings-input"
-                />
-              </div>
-              <div className="settings-item">
-                <label className="settings-label" htmlFor="settings-model">
-                  Model
-                </label>
-                <input
-                  id="settings-model"
-                  type="text"
-                  value={aiConfig.model}
-                  onChange={(e) => setAiConfig({ ...aiConfig, model: e.target.value })}
-                  placeholder="claude-sonnet-5"
-                  className="settings-input"
-                />
-              </div>
-              <div className="settings-item">
-                <button
-                  className="settings-save-btn"
-                  onClick={handleSaveAiConfig}
-                  disabled={aiSaveStatus === "saving"}
-                  aria-busy={aiSaveStatus === "saving" || undefined}
-                >
-                  {aiSaveStatus === "saving" && (
-                    <>
-                      <Icon name="Loader2" size={14} className="settings-save-spinner" /> 保存中...
-                    </>
-                  )}
-                  {aiSaveStatus === "idle" && "保存"}
-                  {aiSaveStatus === "saved" && (
-                    <>
-                      <Icon name="Check" size={14} /> 已保存
-                    </>
-                  )}
-                  {aiSaveStatus === "error" && (
-                    <>
-                      <Icon name="X" size={14} /> 保存失败
-                    </>
-                  )}
-                </button>
-              </div>
-            </>
+            <AiSettingsPanel
+              aiConfig={aiConfig}
+              setAiConfig={setAiConfig}
+              showApiKey={showApiKey}
+              setShowApiKey={setShowApiKey}
+              aiSaveStatus={aiSaveStatus}
+              handleSaveAiConfig={handleSaveAiConfig}
+            />
           )}
         </main>
       </div>

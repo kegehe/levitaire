@@ -486,9 +486,26 @@ pub fn disk_cleanup_audit_list() -> Vec<audit::AuditJobInfo> {
     audit::list_jobs()
 }
 
+/// 按需读取审计明细：后台线程里流式筛选，只回传当前页。
 #[tauri::command]
-pub fn disk_cleanup_audit_read(job_id: String) -> Result<Vec<audit::AuditLine>, String> {
-    audit::read_job(&job_id)
+pub async fn disk_cleanup_audit_read(
+    job_id: String,
+    filter: Option<String>,
+    offset: Option<usize>,
+    limit: Option<usize>,
+) -> Result<audit::AuditPage, String> {
+    tokio::task::spawn_blocking(move || {
+        audit::query_job(
+            &job_id,
+            filter.as_deref(),
+            offset.unwrap_or(0),
+            limit
+                .unwrap_or(audit::PAGE_LIMIT_MAX)
+                .min(audit::PAGE_LIMIT_MAX),
+        )
+    })
+    .await
+    .map_err(|e| format!("读取审计日志任务失败：{e}"))?
 }
 
 /// 一键清空。设置页与本面板都可见（§12.3）。

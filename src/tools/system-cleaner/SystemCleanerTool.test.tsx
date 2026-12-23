@@ -841,25 +841,42 @@ describe("SystemCleanerTool", () => {
       disk_cleanup_audit_list: () => [
         { jobId: "1750000000000", modifiedAt: "2026-09-29T16:00:00+08:00", sizeBytes: 2048 },
       ],
-      disk_cleanup_audit_read: () => [
-        { kind: "header", ts: "2026-09-29T16:00:00+08:00", jobId: "1750000000000", ruleIds: [] },
-        {
-          kind: "entry",
-          ts: "2026-09-29T16:00:01+08:00",
-          ruleId: "temp-user",
-          action: "deleted",
-          path: "C:\\Users\\me\\AppData\\Local\\Temp\\a.tmp",
-          bytes: 1024,
-        },
-        {
-          kind: "entry",
-          ts: "2026-09-29T16:00:02+08:00",
-          ruleId: "recycle-bin",
-          action: "failed",
-          path: "<recycle-bin:fixed-volumes>",
-          bytes: 0,
-        },
-      ],
+      disk_cleanup_audit_read: (args) => {
+        const entries = [
+          {
+            kind: "entry",
+            ts: "2026-09-29T16:00:01+08:00",
+            ruleId: "temp-user",
+            action: "deleted",
+            path: "C:\\Users\\me\\AppData\\Local\\Temp\\a.tmp",
+            bytes: 1024,
+          },
+          {
+            kind: "entry",
+            ts: "2026-09-29T16:00:02+08:00",
+            ruleId: "recycle-bin",
+            action: "failed",
+            path: "<recycle-bin:fixed-volumes>",
+            bytes: 0,
+          },
+        ];
+        const filter = String(args?.filter ?? "")
+          .trim()
+          .toLowerCase();
+        const matched = filter
+          ? entries.filter(
+              (entry) =>
+                entry.path.toLowerCase().includes(filter) ||
+                entry.ruleId.toLowerCase().includes(filter),
+            )
+          : entries;
+        const limit = Number(args?.limit ?? matched.length);
+        return {
+          totalEntries: entries.length,
+          matchedEntries: matched.length,
+          entries: matched.slice(0, limit),
+        };
+      },
     });
 
     await act(async () => {
@@ -877,9 +894,71 @@ describe("SystemCleanerTool", () => {
       fireEvent.change(screen.getByPlaceholderText("规则 id 或路径片段"), {
         target: { value: "recycle" },
       });
-      await Promise.resolve();
+      // 筛选输入有防抖，等一拍再断言后台请求与结果
+      await new Promise((resolve) => setTimeout(resolve, 200));
     });
     expect(screen.getByText(/共 1 条/)).toBeInTheDocument();
+    expect(screen.getByText(/全部 2 条/)).toBeInTheDocument();
+    // 筛选交给后端做：请求里带上了筛选词和页大小
+    expect(mockInvoke).toHaveBeenCalledWith("disk_cleanup_audit_read", {
+      jobId: "1750000000000",
+      filter: "recycle",
+      offset: 0,
+      limit: 200,
+    });
+  });
+
+  it("审计读取失败后再次读取成功会清掉旧错误提示", async () => {
+    await mount();
+    let reads = 0;
+    stubCommands({
+      disk_cleanup_audit_list: () => [
+        { jobId: "1750000000000", modifiedAt: "2026-09-29T16:00:00+08:00", sizeBytes: 2048 },
+      ],
+      disk_cleanup_audit_read: () => {
+        reads += 1;
+        if (reads === 2) return Promise.reject("读取审计日志失败");
+        return {
+          totalEntries: 1,
+          matchedEntries: 1,
+          entries: [
+            {
+              kind: "entry",
+              ts: "2026-09-29T16:00:01+08:00",
+              ruleId: "temp-user",
+              action: "deleted",
+              path: "C:\\Temp\\a.tmp",
+              bytes: 1024,
+            },
+          ],
+        };
+      },
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /审计日志/ }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(screen.getByText("已删除")).toBeInTheDocument();
+
+    // 第一次筛选读取失败：显示错误
+    await act(async () => {
+      fireEvent.change(screen.getByPlaceholderText("规则 id 或路径片段"), {
+        target: { value: "a" },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(screen.getByText(/读取审计日志失败/)).toBeInTheDocument();
+
+    // 再次筛选成功：旧错误必须被清掉
+    await act(async () => {
+      fireEvent.change(screen.getByPlaceholderText("规则 id 或路径片段"), {
+        target: { value: "b" },
+      });
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    });
+    expect(screen.queryByText(/读取审计日志失败/)).toBeNull();
   });
 
   it("发现目标可以取消选择（只传 id，不传路径）", async () => {

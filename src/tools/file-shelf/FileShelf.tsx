@@ -267,6 +267,12 @@ function FileShelf() {
   const confirmClearOpenRef = useRef(false);
   confirmClearOpenRef.current = confirmClearOpen;
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
+  const thumbsRef = useRef(thumbs);
+  thumbsRef.current = thumbs;
+  // 本轮已确认拿不到缩略图的条目：其它图片完成不会触发重试，
+  // 只有 refresh（文件可能已变化）才会清空后重试。
+  const failedThumbs = useRef(new Set<string>());
+  const thumbEpoch = useRef(0);
   // 系统拖放由后端的 IDropTarget 接管，页面收不到 dragover，只能听后端转发。
   // dragArmed：系统里有人开始拖文件了（还没到窗口上）；dragOver：光标已经到了窗口上。
   const [dragArmed, setDragArmed] = useState(false);
@@ -400,6 +406,9 @@ function FileShelf() {
 
   const refresh = useCallback(async () => {
     const snapshot = await invoke<ShelfSnapshot>("shelf_list");
+    // 刷新意味着磁盘状态可能已变化：作废旧的在途结果并允许失败条目重试。
+    thumbEpoch.current += 1;
+    failedThumbs.current.clear();
     setItems(snapshot.items);
     setCollapsed(snapshot.collapsed);
     if (snapshot.notice) setNotice(snapshot.notice);
@@ -475,30 +484,41 @@ function FileShelf() {
   }, [collapsed, items.length, message, notice, win]);
 
   // 逐个串行拉取图片/视频缩略图（后端有缓存，重复请求不重复解码）。
-  // items 或 thumbs 变化都会重跑，直到每条媒体条目都有了结果或失败标记。
+  // 失败的结果记进本轮失败集合，不随其它缩略图写入而重试；刷新清单后才重新尝试。
+  // 循环内直接写入 thumbs，因此不能把 thumbs 放进依赖，否则每成功一张都会打断剩余队列。
   useEffect(() => {
     if (collapsed) return;
     const targets = items.filter(
-      (item) => !item.missing && !thumbs[item.id] && fileVisual(item).media !== null,
+      (item) =>
+        !item.missing &&
+        !thumbsRef.current[item.id] &&
+        !failedThumbs.current.has(item.id) &&
+        fileVisual(item).media !== null,
     );
     if (targets.length === 0) return;
+    const epoch = thumbEpoch.current;
     let cancelled = false;
     (async () => {
       for (const item of targets) {
         if (cancelled) return;
         try {
           const data = await invoke<string | null>("shelf_thumbnail", { id: item.id });
-          if (cancelled || !data) continue;
+          if (cancelled || epoch !== thumbEpoch.current) return;
+          if (!data) {
+            failedThumbs.current.add(item.id);
+            continue;
+          }
           setThumbs((prev) => ({ ...prev, [item.id]: data }));
         } catch {
-          // 提取失败保持类型渐变兜底
+          if (cancelled || epoch !== thumbEpoch.current) return;
+          failedThumbs.current.add(item.id);
         }
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [collapsed, items, thumbs]);
+  }, [collapsed, items]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {

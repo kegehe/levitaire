@@ -268,6 +268,35 @@ impl UpdaterState {
         inner.status = UpdateStatus::default();
     }
 
+    /// 就绪态但磁盘上的安装包已不存在（被系统清理移走 / 手动删除）→ 撤回到无更新态。
+    ///
+    /// 内存里的 `Ready` 只在「包确实落在磁盘上」时才有意义：状态快照、手动检查、
+    /// 提示窗都依赖它。清理工具删掉缓存后若不核对磁盘，界面会继续显示「可安装」，
+    /// 手动检查也会因 `is_ready_for` 复用旧状态而跳过重新下载，直到用户点安装才报错。
+    ///
+    /// 返回 `true` 表示状态确有改动（调用方负责广播）。
+    fn retire_missing_ready_if(&self, package_exists: impl FnOnce(&str) -> bool) -> bool {
+        let mut inner = lock_ignore_poison(&self.inner);
+        if inner.status.phase != UpdatePhase::Ready {
+            return false;
+        }
+        let Some(version) = inner.status.version.as_deref() else {
+            return false;
+        };
+        if package_exists(version) {
+            return false;
+        }
+        // 同锁同改：快照与 ready 凭据必须一起失效
+        inner.ready = None;
+        inner.status = UpdateStatus::default();
+        true
+    }
+
+    /// 以磁盘缓存为准核对就绪态（见 [`Self::retire_missing_ready_if`]）。
+    fn retire_missing_ready(&self) -> bool {
+        self.retire_missing_ready_if(|version| package_path(version).exists())
+    }
+
     /// 该版本是否已下载完成、可以安装
     fn is_ready_for(&self, version: &str) -> bool {
         let inner = lock_ignore_poison(&self.inner);
@@ -336,9 +365,20 @@ impl UpdaterState {
 /// 提示窗与设置页都只认这一条事件（不再有单独的 `update-available` / `update-progress`）：
 /// 状态本就是一份快照，拆成多条事件只会让两处各自拼装、各自漂移。
 fn publish(app: &AppHandle) -> UpdateStatus {
-    let status = app.state::<UpdaterState>().snapshot();
+    let state = app.state::<UpdaterState>();
+    // 每次广播前都以磁盘为准核对就绪态：清理工具可能刚刚移走了安装包。
+    state.retire_missing_ready();
+    let status = state.snapshot();
     let _ = app.emit("update-status", &status);
     status
+}
+
+/// 系统清理结束后调用：缓存包可能已被清理规则移走，重新核对并通知界面撤下就绪提示。
+pub(crate) fn reconcile_after_disk_cleanup(app: &AppHandle) {
+    if app.try_state::<UpdaterState>().is_none() {
+        return;
+    }
+    publish(app);
 }
 
 /// 下载字节累加器 + 上报节流。
@@ -471,12 +511,23 @@ async fn detect_and_download(app: &AppHandle, manual: bool) -> Result<CheckOutco
     // 也不再为它吃一遍 96MB 流量。手动点「检查更新」不受此限（用户主动要，就得给结果）。
     let dismissed = !manual && state.dismissed().as_deref() == Some(version.as_str());
 
-    // 该版本已经「就绪」：可能是本次会话刚下好（状态里记着），也可能是上一次运行
-    // 下好了留在缓存里（磁盘上躺着）。两种情况都直接复用 —— 静默下载的意义就是
-    // 只下一次，重启应用不该再花一遍 96MB。
+    if state.is_ready_for(&version) && !cached.exists() {
+        // 就绪凭据以磁盘为准：缓存包可能已被系统清理移走。不撤销就会在手动检查时
+        // 继续沿用旧的 Ready 快照、跳过下载，直到用户点安装才报读盘失败。
+        state.clear();
+        publish(app);
+        crate::utils::logger::log(
+            "updater",
+            &format!("v{version} 的缓存安装包已不存在，撤销就绪状态"),
+        );
+    }
+
+    // 该版本已就绪且缓存包仍在磁盘上：可能是本次会话刚下好（状态里记着），
+    // 也可能是上一次运行下好了留在缓存里（磁盘上躺着）。两种情况都直接复用 ——
+    // 静默下载的意义就是只下一次，重启应用不该再花一遍 96MB。
     // 缓存文件只由 `store_package` 先写 `.part` 再 rename，所以 `pending-*.exe`
     // 一旦存在就一定是完整包（真伪另由安装前的验签兜底）。
-    if state.is_ready_for(&version) || cached.exists() {
+    if cached.exists() {
         prune_packages(Some(&version));
         if !state.is_ready_for(&version) {
             // 磁盘复用这条路径必须把刚拿到的 Update 补进状态：它携带官方签名与安装
@@ -801,6 +852,8 @@ pub fn show_update_prompt(app: &AppHandle) -> Result<(), String> {
 /// 查询当前更新状态（提示窗启动时兜底同步，设置页展示同一份）。
 #[tauri::command]
 pub fn get_update_status(state: tauri::State<'_, UpdaterState>) -> UpdateStatus {
+    // 清理工具可能在提示窗挂着时移走安装包；读取快照时同样以磁盘为准。
+    state.retire_missing_ready();
     state.snapshot()
 }
 
@@ -1259,6 +1312,76 @@ mod tests {
         assert!(
             !top_level.contains("mod tests"),
             "顶层函数体切多了：把测试模块也包了进来"
+        );
+    }
+
+    /// 就绪态必须先核对磁盘缓存：清理工具移走安装包后，内存里的 `Ready` 必须撤销，
+    /// 否则界面继续显示「可安装」、手动检查也会跳过重新下载。
+    #[test]
+    fn missing_cached_package_revokes_ready_state() {
+        let state = UpdaterState::default();
+        state.inner.lock().unwrap().status = UpdateStatus {
+            version: Some("0.1.6".to_string()),
+            phase: UpdatePhase::Ready,
+            ..Default::default()
+        };
+
+        assert!(
+            !state.retire_missing_ready_if(|_| true),
+            "缓存包仍在磁盘上时不得撤销就绪态（否则断网安装会被破坏）"
+        );
+        assert_eq!(state.snapshot().phase, UpdatePhase::Ready);
+
+        assert!(
+            state.retire_missing_ready_if(|_| false),
+            "缓存包已缺失时必须撤销就绪态"
+        );
+        let snapshot = state.snapshot();
+        assert_eq!(snapshot.phase, UpdatePhase::Idle);
+        assert!(snapshot.version.is_none());
+        assert!(state.ready_update().is_none(), "就绪凭据必须随快照一起清空");
+    }
+
+    /// 非就绪阶段（下载中 / 失败）不因磁盘核对被改写。
+    #[test]
+    fn retire_missing_ready_ignores_non_ready_phases() {
+        for phase in [
+            UpdatePhase::Idle,
+            UpdatePhase::Downloading,
+            UpdatePhase::Failed,
+        ] {
+            let state = UpdaterState::default();
+            state.inner.lock().unwrap().status = UpdateStatus {
+                version: Some("0.1.6".to_string()),
+                phase,
+                ..Default::default()
+            };
+            assert!(
+                !state.retire_missing_ready_if(|_| false),
+                "{phase:?} 阶段不该被磁盘核对改写"
+            );
+            assert_eq!(state.snapshot().phase, phase);
+        }
+    }
+
+    /// 源码级守卫：手动/周期检查复用缓存必须以磁盘上包存在为准，不能只看内存 `Ready`。
+    #[test]
+    fn ready_reuse_requires_cached_package_on_disk() {
+        let body: String = function_body(include_str!("mod.rs"), "async fn detect_and_download(")
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            !body.contains("is_ready_for(&version)||cached.exists()"),
+            "不得仅凭内存就绪态跳过下载：缓存包被清理后手动检查会一直显示已就绪"
+        );
+        assert!(
+            body.contains("is_ready_for(&version)&&!cached.exists()"),
+            "就绪态但缓存缺失时必须先撤销就绪状态"
+        );
+        assert!(
+            body.contains("ifcached.exists(){"),
+            "复用缓存的分支必须直接以磁盘文件是否存在为依据"
         );
     }
 

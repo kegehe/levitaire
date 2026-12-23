@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { invoke } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import FileShelf from "./FileShelf";
-import { clearMockListeners } from "../../test/tauri-mock";
+import { clearMockListeners, emitMockEvent } from "../../test/tauri-mock";
 
 const mockInvoke = vi.mocked(invoke);
 
@@ -312,6 +312,84 @@ describe("FileShelf 拖拽排序", () => {
     expect(grid.scrollTop).toBeGreaterThan(0);
 
     fireEvent.pointerUp(window, { pointerId: 4, clientX: 200, clientY: 420 });
+  });
+});
+
+describe("FileShelf 缩略图请求", () => {
+  const mediaItems = [
+    { id: "img1", name: "img1.png" },
+    { id: "img2", name: "img2.jpg" },
+    { id: "null", name: "null.png" },
+    { id: "err", name: "err.mp4" },
+  ].map(({ id, name }) => ({
+    id,
+    kind: "reference" as const,
+    name,
+    path: `D:\\${name}`,
+    isDir: false,
+    size: 1,
+    addedAt: "2026-10-30T00:00:00Z",
+    missing: false,
+  }));
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    clearMockListeners();
+    mockInvoke.mockImplementation((command, args) => {
+      if (command === "shelf_list") {
+        // 每次调用返回新数组，模拟 IPC 反序列化（同引用会被 React 跳过更新）
+        return Promise.resolve({
+          items: mediaItems.map((item) => ({ ...item })),
+          collapsed: false,
+          notice: null,
+        });
+      }
+      if (command === "shelf_thumbnail") {
+        const { id } = args as { id: string };
+        if (id === "null") return Promise.resolve(null);
+        if (id === "err") return Promise.reject("提取失败");
+        return Promise.resolve(`data:image/jpeg;base64,${id}`);
+      }
+      return Promise.resolve(undefined);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  const thumbCalls = (id: string) =>
+    mockInvoke.mock.calls.filter(
+      ([command, args]) => command === "shelf_thumbnail" && (args as { id: string }).id === id,
+    ).length;
+
+  it("其余缩略图完成不会让失败条目重复请求，刷新后才重试", async () => {
+    render(<FileShelf />);
+    await waitFor(() => {
+      expect(thumbCalls("img1")).toBe(1);
+      expect(thumbCalls("img2")).toBe(1);
+      expect(thumbCalls("null")).toBe(1);
+      expect(thumbCalls("err")).toBe(1);
+    });
+    // 成功结果陆续写入后不应再次触发失败条目（或任何条目）的请求
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(thumbCalls("null")).toBe(1);
+    expect(thumbCalls("err")).toBe(1);
+    expect(thumbCalls("img1")).toBe(1);
+
+    // 刷新清单（文件可能已变化）：失败条目的结果不再缓存，允许重试
+    await act(async () => {
+      emitMockEvent("file-shelf-changed", []);
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(thumbCalls("null")).toBe(2);
+      expect(thumbCalls("err")).toBe(2);
+    });
+    expect(thumbCalls("img1")).toBe(1);
+    expect(thumbCalls("img2")).toBe(1);
   });
 });
 

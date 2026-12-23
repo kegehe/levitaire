@@ -134,7 +134,11 @@ pub fn get_selection_via_clipboard(
                 );
 
                 // 确认剪贴板里仍是这次模拟复制写进去的内容，才把快照写回去
-                restore_clipboard_after_check(saved_clipboard.as_deref(), Some(observed_sequence));
+                restore_clipboard_after_check(
+                    saved_clipboard.as_deref(),
+                    Some(observed_sequence),
+                    Some(t.as_str()),
+                );
 
                 let info = SelectionInfo {
                     text: t,
@@ -186,6 +190,7 @@ pub fn get_selection_via_clipboard(
 unsafe fn restore_clipboard_after_check(
     saved_text: Option<&str>,
     observed_sequence: Option<u32>,
+    written_text: Option<&str>,
 ) -> bool {
     let current_sequence = clipboard_sequence_number();
     if !should_restore_clipboard(saved_text, observed_sequence, current_sequence) {
@@ -199,7 +204,35 @@ unsafe fn restore_clipboard_after_check(
         }
         return false;
     }
-    restore_clipboard_text(saved_text.unwrap_or_default())
+    // 写入后的序号在 CloseClipboard 之后采样，若他人在关闭与采样之间写入剪贴板，
+    // 采样到的会是对方的序号。此时用内容校验兜底：当前剪贴板必须仍是我们写入的文本。
+    if let Some(written) = written_text {
+        if !clipboard_text_matches(written) {
+            crate::utils::logger::log(
+                "clipboard_sel",
+                "clipboard content no longer ours; skip restoration",
+            );
+            return false;
+        }
+    }
+    let Some(expected_sequence) = observed_sequence else {
+        return false;
+    };
+    // 写入前在锁内再次校验序号：内容检查之后若有人写入，放弃恢复而不是覆盖对方
+    matches!(
+        write_clipboard_text_checked(saved_text.unwrap_or_default(), Some(expected_sequence)),
+        ClipboardWriteOutcome::Written(_)
+    )
+}
+
+/// 在锁内读取当前剪贴板文本并与预期文本比较（空文本按一致处理）。
+unsafe fn clipboard_text_matches(expected: &str) -> bool {
+    if !open_clipboard_with_retry() {
+        return false;
+    }
+    let current = read_clipboard_text_locked().unwrap_or_default();
+    let _ = CloseClipboard();
+    current == expected
 }
 
 /// 是否可以把检测前的剪贴板快照写回去。
@@ -313,7 +346,11 @@ pub fn replace_text_via_clipboard(ctx: &SelectionContext, new_text: &str) -> Res
 
         // 模拟 Ctrl+V
         if !simulate_paste() {
-            restore_clipboard_after_check(saved_clipboard.as_deref(), Some(write_sequence));
+            restore_clipboard_after_check(
+                saved_clipboard.as_deref(),
+                Some(write_sequence),
+                Some(new_text),
+            );
             return Err("模拟 Ctrl+V 失败".to_string());
         }
 
@@ -346,7 +383,11 @@ pub fn replace_text_via_clipboard(ctx: &SelectionContext, new_text: &str) -> Res
 
         // 恢复原始剪贴板：只在这之后没人再写过剪贴板时才恢复
         //（用户在等待期间复制了新内容时放过，避免覆盖用户的最新剪贴板）
-        restore_clipboard_after_check(saved_clipboard.as_deref(), Some(write_sequence));
+        restore_clipboard_after_check(
+            saved_clipboard.as_deref(),
+            Some(write_sequence),
+            Some(new_text),
+        );
 
         crate::utils::logger::log("clipboard_sel", "Clipboard replace success");
         Ok(())
@@ -394,11 +435,6 @@ unsafe fn read_clipboard_text_locked() -> Option<String> {
     text
 }
 
-/// 恢复剪贴板文本
-unsafe fn restore_clipboard_text(text: &str) -> bool {
-    write_clipboard_text(text).is_some()
-}
-
 /// 设置剪贴板为指定文本，返回**写入后**的剪贴板序号（`None` = 写入失败）。
 ///
 /// 调用方拿到序号后才能在回滚时判断「这之后有没有人再写过剪贴板」。
@@ -407,9 +443,21 @@ unsafe fn set_clipboard_text(text: &str) -> Option<u32> {
     write_clipboard_text(text)
 }
 
+/// 写入文本到剪贴板的结果。
+/// 区分「没动过剪贴板」与「已清空但写入失败」，调用方据此决定如何恢复原内容。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardWriteOutcome {
+    /// 写入成功，携带关闭剪贴板后采样的剪贴板序号（恢复端会再校验文本内容）
+    Written(u32),
+    /// 数据准备或打开剪贴板失败，原有剪贴板内容未被改动
+    Untouched,
+    /// 已清空剪贴板但数据写入失败，携带清空后的剪贴板序号
+    Emptied(u32),
+}
+
 /// 写入文本到剪贴板（公开，供 quick_input 模块调用）
-pub unsafe fn set_clipboard_text_pub(text: &str) -> bool {
-    write_clipboard_text(text).is_some()
+pub unsafe fn set_clipboard_text_pub(text: &str, expected_sequence: u32) -> ClipboardWriteOutcome {
+    write_clipboard_text_checked(text, Some(expected_sequence))
 }
 
 /// 写入文本到剪贴板（内部公共实现）。
@@ -419,6 +467,16 @@ pub unsafe fn set_clipboard_text_pub(text: &str) -> bool {
 /// 那样两次调用之间若有人（用户自己按 Ctrl+C）写了剪贴板，拿到的是**对方**的序号，
 /// 之后 `current == write_sequence` 会误判「没人改过」，回滚时把用户自己的复制覆盖掉。
 unsafe fn write_clipboard_text(text: &str) -> Option<u32> {
+    match write_clipboard_text_checked(text, None) {
+        ClipboardWriteOutcome::Written(sequence) => Some(sequence),
+        _ => None,
+    }
+}
+
+unsafe fn write_clipboard_text_checked(
+    text: &str,
+    expected_sequence: Option<u32>,
+) -> ClipboardWriteOutcome {
     // ★ 先在私有内存里备好数据，再打开 / 清空剪贴板：分配或复制失败时，用户
     //   原来的剪贴板内容还没被动过。原来的顺序是先 EmptyClipboard 再分配，
     //   分配一失败原有内容就永久丢失了。
@@ -426,37 +484,53 @@ unsafe fn write_clipboard_text(text: &str) -> Option<u32> {
     let byte_len = utf16.len() * 2;
     let hmem = match GlobalAlloc(GMEM_MOVEABLE, byte_len) {
         Ok(handle) => handle,
-        Err(_) => return None,
+        Err(_) => return ClipboardWriteOutcome::Untouched,
     };
     let ptr = GlobalLock(hmem);
     if ptr.is_null() {
         // GlobalLock 失败，hmem 仍有效但无法写入，必须释放避免泄漏
         let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
-        return None;
+        return ClipboardWriteOutcome::Untouched;
     }
     std::ptr::copy_nonoverlapping(utf16.as_ptr(), ptr as *mut u16, utf16.len());
     let _ = GlobalUnlock(hmem);
 
-    // 标记为应用自写：剪贴板监听器（WM_CLIPBOARDUPDATE）据此跳过，
-    // 避免把粘贴/替换/恢复的原内容误入快速输入转盘历史。只在实际要写之前标记，
-    // 分配失败时不留一个没有对应剪贴板事件的陈旧标记。
-    crate::clipboard::listener::mark_self_write(text);
-
-    if OpenClipboard(None).is_err() {
+    if !open_clipboard_with_retry() {
         let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
-        return None;
+        return ClipboardWriteOutcome::Untouched;
+    }
+    // 持有剪贴板锁后再校验一次序号：快照之后若用户已经复制了新内容，放弃本次写入，
+    // 绝不覆盖用户的剪贴板。
+    if let Some(expected) = expected_sequence {
+        if clipboard_sequence_number() != expected {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
+            let _ = CloseClipboard();
+            return ClipboardWriteOutcome::Untouched;
+        }
     }
     if EmptyClipboard().is_err() {
         let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
         let _ = CloseClipboard();
-        return None;
+        return ClipboardWriteOutcome::Untouched;
     }
+    // 标记为应用自写：剪贴板监听器（WM_CLIPBOARDUPDATE）据此跳过，
+    // 避免把粘贴/替换/恢复的原内容误入快速输入转盘历史。必须在清空剪贴板
+    // 成功之后标记：分配/打开失败或清空失败时不留没有对应事件的陈旧标记。
+    crate::clipboard::listener::mark_self_write(text);
     let set_ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok();
     if !set_ok {
         let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
     }
     let _ = CloseClipboard();
-    set_ok.then(|| clipboard_sequence_number())
+    // 序号在关闭剪贴板之后采样（与原实现一致）：关闭剪贴板时系统会为派生格式
+    // （CF_TEXT/CF_OEMTEXT/CF_LOCALE 等）推进序号，关锁前采样会拿到旧值，
+    // 导致恢复守卫误判「被他人改写」。
+    let sequence = clipboard_sequence_number();
+    if set_ok {
+        ClipboardWriteOutcome::Written(sequence)
+    } else {
+        ClipboardWriteOutcome::Emptied(sequence)
+    }
 }
 
 /// 模拟 Ctrl+C 按键
@@ -1026,55 +1100,224 @@ pub fn write_clipboard_image(dib_data: &[u8]) -> bool {
     }
 }
 
-/// 恢复快速输入前保存的文本和 DIB 图片格式。
-/// 两种格式必须在同一次 OpenClipboard 中写入，否则后写入的格式会清掉先前内容。
-pub unsafe fn restore_clipboard_snapshot(text: Option<&str>, dib_data: Option<&[u8]>) -> bool {
-    if text.is_none() && dib_data.is_none() {
-        return false;
-    }
-    if let Some(text) = text {
-        crate::clipboard::listener::mark_self_write(text);
-    }
-    if OpenClipboard(None).is_err() {
-        return false;
-    }
-    let _ = EmptyClipboard();
-    let mut all_ok = true;
+/// 剪贴板完整快照：按格式保存原始 HGLOBAL 数据（文本、DIB、文件列表、HTML/RTF 等）。
+///
+/// 旧实现只保存 CF_UNICODETEXT 和 CF_DIB，恢复时其余格式全部丢失：
+/// 复制文件后经快速输入粘贴，资源管理器里的文件列表（CF_HDROP）已被抹掉；
+/// 富文本也只剩纯文本。
+#[derive(Debug, Clone)]
+pub struct ClipboardSnapshot {
+    /// 快照对应的剪贴板序号（采集前后序号一致才视为有效快照）
+    pub sequence: u32,
+    formats: Vec<(u32, Vec<u8>)>,
+}
 
-    let mut write_format = |format: u32, data: &[u8]| {
+/// 单个格式数据上限（防止异常格式句柄把内存撑爆）。
+/// 需覆盖应用内复制图片允许的最大尺寸（25M 像素 × 4 字节 ≈ 100 MB）及 DIB 头。
+const MAX_SNAPSHOT_FORMAT_BYTES: usize = 128 * 1024 * 1024;
+/// 快照总数据上限
+const MAX_SNAPSHOT_TOTAL_BYTES: usize = 160 * 1024 * 1024;
+/// 快照最多保存的格式数量
+const MAX_SNAPSHOT_FORMATS: usize = 128;
+
+/// 该格式的数据不是可直接 GlobalLock 读写的 HGLOBAL 字节块（GDI 句柄/私有句柄等），
+/// 无法用「读原始字节再写回」的方式跨进程复制，快照时跳过。
+/// 常见的文件列表 CF_HDROP、富文本 HTML Format / Rich Text Format、CF_DIB / CF_DIBV5
+/// 都是 HGLOBAL，会被完整保留。
+fn is_non_hglobal_format(format: u32) -> bool {
+    matches!(format, 2 | 3 | 9 | 14 | 0x0080) // CF_BITMAP/METAFILEPICT/PALETTE/ENHMETAFILE/OWNERDISPLAY
+        || (0x0082..=0x008E).contains(&format) // CF_DSP*
+        || (0x0200..=0x02FF).contains(&format) // CF_PRIVATEFIRST..LAST（所有者自定义句柄）
+        || (0x0300..=0x03FF).contains(&format) // CF_GDIOBJFIRST..LAST
+}
+
+/// 在当前已打开的剪贴板会话中读取全部可快照格式。
+/// 任何可快照格式读取失败 / 超限 / 数量超限，或剪贴板非空但没有任何可快照格式时
+/// 返回 None：快照不完整时宁可放弃本次粘贴，也不要用残缺快照清空用户原剪贴板。
+unsafe fn read_all_clipboard_formats_locked() -> Option<Vec<(u32, Vec<u8>)>> {
+    let mut formats: Vec<(u32, Vec<u8>)> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut enumerated = false;
+    let mut format = EnumClipboardFormats(0);
+    while format != 0 {
+        enumerated = true;
+        if !is_non_hglobal_format(format) {
+            if formats.len() >= MAX_SNAPSHOT_FORMATS {
+                return None;
+            }
+            let data = read_clipboard_format_locked(format, &mut total_bytes)?;
+            formats.push((format, data));
+        }
+        format = EnumClipboardFormats(format);
+    }
+    if enumerated && formats.is_empty() {
+        // 剪贴板里只有无法按 HGLOBAL 复制的格式（如纯 CF_BITMAP）：没有可恢复内容
+        return None;
+    }
+    Some(formats)
+}
+
+/// 读取指定格式的原始 HGLOBAL 数据（调用方必须已打开剪贴板）。
+/// 失败或超出上限时返回 None；调用方会据此放弃整份快照，避免留下残缺快照。
+unsafe fn read_clipboard_format_locked(format: u32, total_bytes: &mut usize) -> Option<Vec<u8>> {
+    let handle = GetClipboardData(format).ok()?;
+    if handle.is_invalid() {
+        return None;
+    }
+    let hmem = HGLOBAL(handle.0);
+    let ptr = GlobalLock(hmem);
+    if ptr.is_null() {
+        return None;
+    }
+    let size = GlobalSize(hmem);
+    let data = if size == 0
+        || size > MAX_SNAPSHOT_FORMAT_BYTES
+        || total_bytes.saturating_add(size) > MAX_SNAPSHOT_TOTAL_BYTES
+    {
+        None
+    } else {
+        *total_bytes += size;
+        Some(std::slice::from_raw_parts(ptr as *const u8, size).to_vec())
+    };
+    let _ = GlobalUnlock(hmem);
+    data
+}
+
+/// 打开剪贴板，遇到其他进程短暂占用（OpenClipboard 返回拒绝访问）时重试几次。
+unsafe fn open_clipboard_with_retry() -> bool {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if OpenClipboard(None).is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// 采集当前剪贴板的完整快照（全部可保存格式的原始数据）。
+///
+/// 打开剪贴板可能被其他进程短暂占用，重试几次；采集前后剪贴板序号必须一致，
+/// 否则说明采集期间剪贴板被改写，结果可能新旧混杂，重试。
+/// 返回 None 表示始终无法取得稳定快照（调用方应放弃写入，以免破坏原剪贴板内容）。
+pub unsafe fn capture_clipboard_snapshot() -> Option<ClipboardSnapshot> {
+    for attempt in 0..5 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let before = clipboard_sequence_number();
+        if !open_clipboard_with_retry() {
+            continue;
+        }
+        let formats = match read_all_clipboard_formats_locked() {
+            Some(formats) => formats,
+            None => {
+                let _ = CloseClipboard();
+                return None;
+            }
+        };
+        let _ = CloseClipboard();
+        let after = clipboard_sequence_number();
+        if before == after {
+            return Some(ClipboardSnapshot {
+                sequence: after,
+                formats,
+            });
+        }
+    }
+    None
+}
+
+/// 从 CF_UNICODETEXT 原始数据中解码文本（用于自写标记）。
+fn decode_unicodetext_data(data: &[u8]) -> String {
+    let mut units: Vec<u16> = data
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    if let Some(pos) = units.iter().position(|&u| u == 0) {
+        units.truncate(pos);
+    }
+    String::from_utf16_lossy(&units)
+}
+
+/// 将快照写回剪贴板：先在私有内存备好全部格式，确认无误后再清空并写回。
+///
+/// 快照为空（原本剪贴板为空）时只清空剪贴板，保证不会残留本次输入的文本。
+/// `expected_sequence` 为写入者观察到的剪贴板序号；`expected_current_text` 为本次写入的
+/// 文本：打开剪贴板后若序号或文本与预期不符，说明期间用户自己复制了新内容，放弃恢复
+/// 并返回 false（保留用户的新内容）。
+/// 所有格式在同一次 OpenClipboard 会话内写入，避免后写格式清掉先前格式。
+pub unsafe fn restore_clipboard_snapshot(
+    snapshot: &ClipboardSnapshot,
+    expected_sequence: u32,
+    expected_current_text: Option<&str>,
+) -> bool {
+    let restored_text = snapshot
+        .formats
+        .iter()
+        .find(|(format, _)| *format == CF_UNICODETEXT)
+        .map(|(_, data)| decode_unicodetext_data(data));
+    if !open_clipboard_with_retry() {
+        return false;
+    }
+    let sequence_matches = clipboard_sequence_number() == expected_sequence;
+    let content_matches = match expected_current_text {
+        None => true,
+        // 写入失败清空后的预期状态必须是真的空剪贴板（没有任何格式，含图片等非文本格式）
+        Some("") => EnumClipboardFormats(0) == 0,
+        Some(expected) => read_clipboard_text_locked().unwrap_or_default() == expected,
+    };
+    if !sequence_matches || !content_matches {
+        let _ = CloseClipboard();
+        return false;
+    }
+
+    // 先分配并复制所有格式：任何一步失败都直接释放并放弃，原剪贴板内容不受影响。
+    let mut prepared: Vec<(u32, HANDLE)> = Vec::with_capacity(snapshot.formats.len());
+    for (format, data) in &snapshot.formats {
         let hmem = match GlobalAlloc(GMEM_MOVEABLE, data.len()) {
-            Ok(h) => h,
+            Ok(handle) => handle,
             Err(_) => {
-                all_ok = false;
-                return;
+                for (_, prepared_handle) in prepared {
+                    let _ =
+                        windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(prepared_handle.0)));
+                }
+                let _ = CloseClipboard();
+                return false;
             }
         };
         let ptr = GlobalLock(hmem);
         if ptr.is_null() {
             let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
-            all_ok = false;
-            return;
+            for (_, prepared_handle) in prepared {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(prepared_handle.0)));
+            }
+            let _ = CloseClipboard();
+            return false;
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
         let _ = GlobalUnlock(hmem);
-        if SetClipboardData(format, Some(HANDLE(hmem.0))).is_err() {
-            let _ = windows::Win32::Foundation::GlobalFree(Some(hmem));
+        prepared.push((*format, HANDLE(hmem.0)));
+    }
+
+    if EmptyClipboard().is_err() {
+        for (_, prepared_handle) in prepared {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(prepared_handle.0)));
+        }
+        let _ = CloseClipboard();
+        return false;
+    }
+    // 确认剪贴板已清空后再标记自写，避免被放弃的恢复留下陈旧标记
+    if let Some(text) = restored_text.as_deref() {
+        crate::clipboard::listener::mark_self_write(text);
+    }
+    let mut all_ok = true;
+    for (format, handle) in prepared {
+        if SetClipboardData(format, Some(handle)).is_err() {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(handle.0)));
             all_ok = false;
         }
-    };
-
-    if let Some(text) = text {
-        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        write_format(
-            CF_UNICODETEXT,
-            std::slice::from_raw_parts(
-                utf16.as_ptr() as *const u8,
-                utf16.len() * std::mem::size_of::<u16>(),
-            ),
-        );
-    }
-    if let Some(dib_data) = dib_data {
-        write_format(CF_DIB, dib_data);
     }
 
     let _ = CloseClipboard();
@@ -1218,6 +1461,41 @@ mod tests {
             text_read < sequence_read && sequence_read < close,
             "文本与序号必须在同一次 Open/Close 之间读取"
         );
+    }
+
+    // ─── 剪贴板完整快照 ──────────────────────────────────────────
+
+    #[test]
+    fn non_hglobal_formats_are_skipped() {
+        // 句柄类格式不能按 HGLOBAL 原样复制
+        assert!(is_non_hglobal_format(2)); // CF_BITMAP
+        assert!(is_non_hglobal_format(3)); // CF_METAFILEPICT
+        assert!(is_non_hglobal_format(9)); // CF_PALETTE
+        assert!(is_non_hglobal_format(14)); // CF_ENHMETAFILE
+        assert!(is_non_hglobal_format(0x0080)); // CF_OWNERDISPLAY
+        assert!(is_non_hglobal_format(0x0082)); // CF_DSPBITMAP
+        assert!(is_non_hglobal_format(0x0200)); // CF_PRIVATEFIRST
+        assert!(is_non_hglobal_format(0x0300)); // CF_GDIOBJFIRST
+
+        // 常见的可复制格式必须保留
+        assert!(!is_non_hglobal_format(13)); // CF_UNICODETEXT
+        assert!(!is_non_hglobal_format(8)); // CF_DIB
+        assert!(!is_non_hglobal_format(17)); // CF_DIBV5
+        assert!(!is_non_hglobal_format(15)); // CF_HDROP（文件列表）
+        assert!(!is_non_hglobal_format(0xC000)); // 注册格式（HTML Format 等）
+    }
+
+    #[test]
+    fn decode_unicodetext_data_stops_at_nul() {
+        let mut data: Vec<u8> = "富文本abc"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .chain("tail".encode_utf16())
+            .flat_map(|u| u.to_le_bytes())
+            .collect();
+        assert_eq!(decode_unicodetext_data(&data), "富文本abc");
+        data.clear();
+        assert_eq!(decode_unicodetext_data(&data), "");
     }
 
     // ─── 虚拟键码 ────────────────────────────────────────────────

@@ -232,11 +232,10 @@ fn main() {
                 let qi_history_enabled = config_manager
                     .get_quick_input_history_enabled()
                     .unwrap_or(true);
-                quick_input::set_history_enabled(qi_history_enabled);
                 let qi_history_limit = config_manager
                     .get_quick_input_history_limit()
                     .unwrap_or(quick_input::HISTORY_DEFAULT_LIMIT);
-                quick_input::set_history_limit(qi_history_limit);
+                quick_input::init_history_settings(qi_history_enabled, qi_history_limit);
                 quick_input::load_history();
                 let qi_enabled = config_manager.get_quick_input_enabled().unwrap_or(false);
                 // 工具停用时剪贴板监听不得记录历史；该值必须在监听线程启动前写入。
@@ -264,6 +263,13 @@ fn main() {
                 } else {
                     quick_input::MODE_CLICK
                 });
+                crate::utils::logger::log(
+                    "quick_input",
+                    &format!(
+                        "startup trigger: enabled={} key={} vk=0x{:X} mode={}",
+                        qi_enabled, qi_key, vk, qi_mode
+                    ),
+                );
                 // 同步音效配置：三个值必须一次性全读出来，否则未读的那项会停在默认值
                 // （例如用户开了音效、但风格读的是默认 —— 若默认恰为 none 就会静音）。
                 quick_input::set_sound_config(
@@ -278,7 +284,12 @@ fn main() {
                 // 启用时预创建转盘 overlay 窗口，确保键盘钩子触发 begin_wheel 时
                 // emit_to("quick-input-overlay") 能找到目标。窗口已存在时为空操作。
                 if qi_enabled {
-                    quick_input::ensure_window(app.handle()).ok();
+                    if let Err(error) = quick_input::ensure_window(app.handle()) {
+                        crate::utils::logger::log(
+                            "quick_input",
+                            &format!("startup overlay creation failed: {}", error),
+                        );
+                    }
                 }
             }
 
@@ -644,7 +655,6 @@ fn main() {
                 let win_w = inner.width as i32;
                 let win_h = inner.height as i32;
                 let scale = orb.scale_factor().unwrap_or(1.0);
-                let visual_size = 56.0 * scale;
                 // Legacy orb: 42px in a 64px window (11px margin); new orb: 56px in 96px (20px margin).
                 // The 9px difference keeps the old visual anchor stable during migration.
                 let position_offset = (9.0 * scale).round() as i32;
@@ -672,35 +682,10 @@ fn main() {
                             y: y + position_offset,
                         },
                     );
-                } else {
-                    let margin = 20.0f64;
-                    // 取主屏工作区（已排除任务栏），避免浮球被任务栏遮挡
-                    // SPI_GETWORKAREA 在 DPI-aware 进程下返回物理像素，与 PhysicalPosition 单位一致
-                    #[cfg(target_os = "windows")]
-                    {
-                        use windows::Win32::Foundation::RECT;
-                        use windows::Win32::UI::WindowsAndMessaging::{
-                            SystemParametersInfoW, SPI_GETWORKAREA,
-                            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-                        };
-                        let mut rc = RECT::default();
-                        let ok = unsafe {
-                            SystemParametersInfoW(
-                                SPI_GETWORKAREA,
-                                0,
-                                Some(&mut rc as *mut _ as *mut std::ffi::c_void),
-                                SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-                            )
-                            .is_ok()
-                        };
-                        if ok {
-                            let x = rc.right as f64 - (win_w as f64 + visual_size) / 2.0 - margin;
-                            let y = rc.bottom as f64 - (win_h as f64 + visual_size) / 2.0 - margin;
-                            let _ = orb.set_position(tauri::Position::Physical(
-                                tauri::PhysicalPosition::new(x as i32, y as i32),
-                            ));
-                        }
-                    }
+                } else if let Some((x, y)) = commands::default_orb_position(win_w, win_h) {
+                    let _ = orb.set_position(tauri::Position::Physical(
+                        tauri::PhysicalPosition::new(x, y),
+                    ));
                 }
             }
 

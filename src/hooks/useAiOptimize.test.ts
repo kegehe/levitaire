@@ -494,6 +494,77 @@ describe("useAiOptimize", () => {
     expect(result.current.isLoading).toBe(false);
     expect(result.current.optimizedText).toBe("结果");
     expect(result.current.errorMessage).toBeNull();
+    expect(result.current.truncated).toBe(false);
+  });
+
+  it("done 事件携带 truncated 时暴露截断标记", async () => {
+    mockInvoke.mockReturnValueOnce(new Promise(() => {}));
+
+    const { result } = renderHook(() => useAiOptimize());
+
+    await act(async () => {
+      result.current.optimize("input", {
+        id: "p",
+        icon: "Sparkles",
+        label: "润色",
+        systemPrompt: "sp",
+      });
+    });
+
+    await act(async () => {
+      emitAiStream({ type: "chunk", data: "半截" });
+      emitAiStream({ type: "done", truncated: true });
+    });
+
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.optimizedText).toBe("半截");
+    expect(result.current.truncated).toBe(true);
+  });
+
+  it("截断且没有任何输出时报错而不是静默结束", async () => {
+    mockInvoke.mockReturnValueOnce(new Promise(() => {}));
+
+    const { result } = renderHook(() => useAiOptimize());
+
+    await act(async () => {
+      result.current.optimize("input", {
+        id: "p",
+        icon: "Sparkles",
+        label: "润色",
+        systemPrompt: "sp",
+      });
+    });
+
+    await act(async () => {
+      emitAiStream({ type: "done", truncated: true });
+    });
+
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.truncated).toBe(true);
+    expect(result.current.errorMessage).toContain("输出上限");
+  });
+
+  it("空结果视为错误，避免清空调用方现有文本", async () => {
+    mockInvoke.mockReturnValueOnce(new Promise(() => {}));
+
+    const { result } = renderHook(() => useAiOptimize());
+
+    await act(async () => {
+      result.current.optimize("input", {
+        id: "p",
+        icon: "Sparkles",
+        label: "润色",
+        systemPrompt: "sp",
+      });
+    });
+
+    await act(async () => {
+      emitAiStream({ type: "done" });
+    });
+
+    expect(result.current.isLoading).toBe(false);
+    expect(result.current.truncated).toBe(false);
+    expect(result.current.errorMessage).toBe("AI 未返回任何内容，请重试或检查模型配置");
   });
 
   it("error 事件设置错误信息", async () => {

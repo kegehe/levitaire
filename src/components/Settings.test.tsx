@@ -639,6 +639,37 @@ describe("Settings 悬浮窗位置恢复", () => {
     expect(mockInvoke).toHaveBeenCalledWith("clear_quick_input_history");
   });
 
+  // 文件被占用导致后端删除失败时必须提示失败，不能显示「已清空」。
+  it("清空历史失败时提示错误且不显示已清空", async () => {
+    mockInvoke.mockImplementation((command) => {
+      if (command === "get_quick_input_history_enabled") return Promise.resolve(true);
+      if (command === "get_quick_input_history_limit") return Promise.resolve(5);
+      if (command === "get_quick_input_history")
+        return Promise.resolve([{ preview: "secret", text: "secret" }]);
+      if (command === "get_quick_input_history_notice") return Promise.resolve(null);
+      if (command === "clear_quick_input_history")
+        return Promise.reject(new Error("删除剪贴板历史文件失败: 被占用"));
+      if (command === "get_quick_input_snippets_enabled") return Promise.resolve(true);
+      return Promise.resolve("");
+    });
+    render(<Settings />);
+    await act(async () => {
+      await Promise.resolve();
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "快速输入" }));
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "清空历史" }));
+      await Promise.resolve();
+    });
+    expect(await screen.findByText("清空失败")).toBeInTheDocument();
+    expect(screen.queryByText("已清空")).toBeNull();
+    expect(screen.getByText("secret")).toBeInTheDocument();
+  });
+
   it("拖拽整行调整预设词顺序并保存", async () => {
     mockInvoke.mockImplementation((command) => {
       if (command === "get_quick_input_history_enabled") return Promise.resolve(true);

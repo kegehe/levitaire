@@ -94,6 +94,7 @@ function LongCaptureControls() {
       console.info("[long-capture] started", payload);
       previewRequestRef.current++;
       setWarning(null);
+      setShelfMessage(null);
       setView({ kind: "capturing", result: payload });
     });
     const unlistenWarning = listen<{ resultId: number; message: string }>("long-capture-warning", ({ payload }) => {
@@ -110,6 +111,7 @@ function LongCaptureControls() {
       // 会话已取消：清掉 view 让轮询 effect 立刻停掉，别在隐藏窗口上继续打 IPC。
       setView(null);
       setWarning(null);
+      setShelfMessage(null);
       void win.hide();
     });
     const unReadyRequest = listen("long-capture-controls-ready-request", () => {
@@ -283,15 +285,27 @@ function LongCaptureControls() {
   const save = async () => {
     if (!view || view.kind !== "preview" || actionPending.current) return;
     actionPending.current = true;
+    // 重新发起保存时先清掉上一次的旧错误/提示，避免取消对话框后仍残留错误
+    setShelfMessage(null);
     try {
-      const saved = await invoke<boolean>("save_long_capture", { resultId: view.result.resultId });
+      let saved: boolean;
+      try {
+        saved = await invoke<boolean>("save_long_capture", { resultId: view.result.resultId });
+      } catch (error) {
+        console.error("save long capture failed", error);
+        setShelfMessage(typeof error === "string" ? error : "保存长截图失败");
+        return;
+      }
       // The native save dialog returns false when the user cancels. Keep the
       // preview open in that case so the capture is still available.
-      if (saved) {
+      if (!saved) return;
+      try {
         await close();
+      } catch (error) {
+        // 保存已成功，关闭/隐藏预览失败不能误报成保存失败
+        console.error("close long capture preview failed", error);
+        setShelfMessage(typeof error === "string" ? error : "关闭预览失败");
       }
-    } catch (error) {
-      console.error("save long capture failed", error);
     } finally {
       actionPending.current = false;
     }
@@ -326,8 +340,9 @@ function LongCaptureControls() {
     previewRequestRef.current++;
     await invoke("discard_long_capture", { resultId: view.result.resultId }).catch(() => {});
     await win.hide();
-    setView(null);
     setWarning(null);
+    setShelfMessage(null);
+    setView(null);
   };
 
   if (!view) return null;

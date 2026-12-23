@@ -224,7 +224,7 @@ const internals: TauriInternals = {
       case "disk_cleanup_audit_list":
         return [];
       case "disk_cleanup_audit_read":
-        return [];
+        return { totalEntries: 0, matchedEntries: 0, entries: [] };
       default:
         // discover/watch 的历史快照：预览页一律空着
         return null;

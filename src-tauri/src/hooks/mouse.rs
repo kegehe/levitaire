@@ -265,7 +265,7 @@ fn is_window_clickable(hwnd_ptr: *mut std::ffi::c_void) -> bool {
 /// 与前端 `FloatingOrb.tsx::isPointWithinOrb` 的 `rect.width / 2 + 2` 同源。
 const ORB_HIT_RADIUS_LOGICAL: f64 = ORB_BALL_LOGICAL / 2.0 + 2.0;
 /// 视觉球逻辑边长，与 tokens.css 的 `--orb-size` 同步。
-const ORB_BALL_LOGICAL: f64 = 56.0;
+pub(crate) const ORB_BALL_LOGICAL: f64 = 56.0;
 /// orb 窗口逻辑高度（tauri.conf.json 的 `height`），用于把逻辑半径等比换算成物理像素。
 ///
 /// ⚠️ 这里用**高度**而不是宽度做基准：Windows 对带标题栏样式的窗口强制最小宽度
@@ -274,7 +274,7 @@ const ORB_BALL_LOGICAL: f64 = 56.0;
 /// 于是配置里的 96 宽在运行时会被系统拉到 **135**（`setSize` 也设不回去）。
 /// 拿宽度当基准会把热区半径放大 135/96 ≈ 1.4 倍（30 → 42 逻辑），导致「球外一大圈」
 /// 被误判为点在球上；高度不受该限制（96 > SM_CYMINTRACK），是可靠的基准。
-const ORB_WINDOW_HEIGHT_LOGICAL: f64 = 96.0;
+pub(crate) const ORB_WINDOW_HEIGHT_LOGICAL: f64 = 96.0;
 
 /// 点到圆心的圆形判定（不含窗口句柄，便于单测）
 fn point_in_circle(cx: f64, cy: f64, radius: f64, x: i32, y: i32) -> bool {

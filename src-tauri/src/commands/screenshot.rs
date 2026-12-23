@@ -481,6 +481,7 @@ pub async fn save_image(
                 .and_then(|value| value.to_str())
                 .unwrap_or("screenshot");
             let full_path = super::media_filename::unique_path(dir, kind, "png");
+            super::ensure_outside_recording_temp(&full_path)?;
             return tokio::task::spawn_blocking(move || {
                 std::fs::write(&full_path, &bytes).map_err(|e| format!("写入文件失败: {}", e))?;
                 Ok(true)
@@ -516,6 +517,7 @@ pub async fn save_image(
 
         match path {
             Some(path) => {
+                super::ensure_outside_recording_temp(&path)?;
                 std::fs::write(&path, &bytes).map_err(|e| format!("写入文件失败: {}", e))?;
                 Ok(true)
             }

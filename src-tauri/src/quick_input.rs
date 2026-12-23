@@ -849,8 +849,11 @@ fn history_path() -> PathBuf {
 /// 保持当前（默认空）历史，不影响正常启动；只有「文件存在但读不出来」会
 /// 进入只读，禁止后续保存覆盖原文件。
 pub fn load_history() {
-    if !get_history_enabled() {
-        clear_history();
+    if !get_history_enabled() || get_history_limit() == 0 {
+        // 已停用 / 不保留历史：即使文件删除失败也不能把旧记录（含收藏项）读回来
+        if clear_history().is_err() {
+            clear_history_memory();
+        }
         return;
     }
     let (items, issue) = match load_history_checked(&history_path()) {
@@ -873,17 +876,48 @@ pub fn load_history() {
     }
 }
 
-/// 设置历史保留条数，并立即裁剪内存及磁盘中的旧记录。
-/// 值由命令层校验到 HISTORY_MAX 以内；这里再次保护，避免其他调用方传入异常值。
-pub fn set_history_limit(limit: usize) {
+/// 启动时应用配置中的历史开关与保留条数。
+/// 与运行时的设置命令不同：即使旧文件清理失败也要保持配置状态（停用 / 0 档），
+/// 避免本会话继续记录或把旧历史读回来；同时记下只读提示，后续重新启用时会先重试清空。
+pub fn init_history_settings(enabled: bool, limit: usize) {
+    HISTORY_ENABLED.store(enabled, Ordering::SeqCst);
     let limit = limit.min(HISTORY_MAX);
     HISTORY_LIMIT.store(limit, Ordering::SeqCst);
+    if !enabled || limit == 0 {
+        if let Err(error) = clear_history() {
+            clear_history_memory();
+            if let Ok(mut flag) = HISTORY_LOAD_ISSUE.lock() {
+                *flag = Some(crate::utils::storage::LoadIssue::readonly(error));
+            }
+        }
+    }
+}
+
+/// 设置历史保留条数，并立即裁剪内存及磁盘中的旧记录。
+/// 值由命令层校验到 HISTORY_MAX 以内；这里再次保护，避免其他调用方传入异常值。
+/// 失败（例如删除旧文件失败）时不改动保留条数与内存历史，调用方据此回滚界面与配置。
+pub fn set_history_limit(limit: usize) -> Result<(), String> {
+    let limit = limit.min(HISTORY_MAX);
+    let previous = HISTORY_LIMIT.load(Ordering::SeqCst);
 
     if limit == 0 {
+        if previous == 0 {
+            return Ok(());
+        }
         // 0 = 不保留任何历史，连同收藏项一并清除（用户显式停用）。
-        clear_history();
-        return;
+        HISTORY_LIMIT.store(0, Ordering::SeqCst);
+        if let Err(error) = clear_history() {
+            HISTORY_LIMIT.store(previous, Ordering::SeqCst);
+            return Err(error);
+        }
+        return Ok(());
     }
+
+    if previous == 0 {
+        // 0 档期间清空失败可能残留旧文件：恢复保留历史前先清掉，避免旧记录复活
+        clear_history()?;
+    }
+    HISTORY_LIMIT.store(limit, Ordering::SeqCst);
 
     let mut changed = false;
     if let Ok(mut hist) = HISTORY.lock() {
@@ -896,6 +930,7 @@ pub fn set_history_limit(limit: usize) {
         #[cfg(not(test))]
         save_history();
     }
+    Ok(())
 }
 
 /// 按保留条数裁剪历史缓冲（内存顺序：最旧在前、最新在后）。
@@ -932,11 +967,23 @@ pub fn get_history_enabled() -> bool {
 }
 
 /// Enable or disable clipboard history. Disabling also removes existing data.
-pub fn set_history_enabled(enabled: bool) {
-    HISTORY_ENABLED.store(enabled, Ordering::SeqCst);
-    if !enabled {
-        clear_history();
+/// 失败时保持原开关状态与内存历史不变；重新启用前会先清理停用期间可能残留的旧文件。
+pub fn set_history_enabled(enabled: bool) -> Result<(), String> {
+    let previous = HISTORY_ENABLED.load(Ordering::SeqCst);
+    if enabled == previous {
+        return Ok(());
     }
+    if enabled {
+        clear_history()?;
+        HISTORY_ENABLED.store(true, Ordering::SeqCst);
+        return Ok(());
+    }
+    HISTORY_ENABLED.store(false, Ordering::SeqCst);
+    if let Err(error) = clear_history() {
+        HISTORY_ENABLED.store(previous, Ordering::SeqCst);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// 读取并解密历史文件，过滤空文本后裁剪到 HISTORY_MAX 上限。
@@ -1140,25 +1187,32 @@ pub fn get_history() -> Vec<ClipboardHistoryItem> {
 }
 
 /// 删除某一条（含同文本）历史记录。收藏项同样被删除。
-/// 返回是否确有删除。删除后内存为空时连历史文件一并移除。
-pub fn remove_history_item(text: &str) -> bool {
-    let mut removed = false;
-    let mut empty = false;
-    if let Ok(mut hist) = HISTORY.lock() {
-        let before = hist.len();
-        hist.retain(|item| item.text != text);
-        removed = hist.len() != before;
-        empty = hist.is_empty();
-    }
+/// 返回是否确有删除。删除后内存为空时连历史文件一并移除；文件删除失败时恢复内存并返回错误。
+pub fn remove_history_item(text: &str) -> Result<bool, String> {
+    let (removed, empty, original) = match HISTORY.lock() {
+        Ok(mut hist) => {
+            let original = hist.clone();
+            let before = hist.len();
+            hist.retain(|item| item.text != text);
+            (hist.len() != before, hist.is_empty(), original)
+        }
+        Err(_) => (false, false, Vec::new()),
+    };
     if removed {
         if empty {
-            clear_history();
+            if let Err(error) = clear_history() {
+                // 文件没能删掉：恢复内存列表，保持界面与磁盘一致
+                if let Ok(mut hist) = HISTORY.lock() {
+                    *hist = original;
+                }
+                return Err(error);
+            }
         } else {
             #[cfg(not(test))]
             save_history();
         }
     }
-    removed
+    Ok(removed)
 }
 
 /// 收藏 / 取消收藏某条历史记录（按文本精确匹配，同文本记录状态一致）。
@@ -1186,7 +1240,8 @@ pub fn set_history_favorite(text: &str, favorite: bool) -> bool {
 
 /// 清空历史并删除本地历史文件。
 /// 无条件删除文件（即使内存历史已为空也清除残留），确保清空后重启不会恢复旧历史。
-pub fn clear_history() {
+/// 文件删除失败时返回错误且保持内存历史不变，避免界面显示已清空、重启后旧记录又回来。
+pub fn clear_history() -> Result<(), String> {
     #[cfg(not(test))]
     {
         let _guard = history_save_lock()
@@ -1194,17 +1249,18 @@ pub fn clear_history() {
             .unwrap_or_else(|e| e.into_inner());
         // 删除文件与清空内存必须在同一把锁内：否则并发保存会拿旧快照把刚清掉的
         // 历史重新写回文件。
-        let removed = remove_history_file(&history_path());
+        if let Err(error) = remove_history_file(&history_path()) {
+            // 删除失败说明原文件可能仍完好：保持内存与只读状态不动，便于用户解除占用后重试。
+            return Err(error);
+        }
         if let Ok(mut h) = HISTORY.lock() {
             h.clear();
         }
-        // 只有确认文件已不存在才解除只读。删除失败说明原文件可能仍完好，
-        // 保持只读，避免下一次保存把它覆盖掉。
-        if removed {
-            if let Ok(mut flag) = HISTORY_LOAD_ISSUE.lock() {
-                *flag = None;
-            }
+        // 确认文件已不存在才解除只读。
+        if let Ok(mut flag) = HISTORY_LOAD_ISSUE.lock() {
+            *flag = None;
         }
+        Ok(())
     }
     #[cfg(test)]
     {
@@ -1215,17 +1271,26 @@ pub fn clear_history() {
         if let Ok(mut flag) = HISTORY_LOAD_ISSUE.lock() {
             *flag = None;
         }
+        Ok(())
     }
 }
 
-/// 删除历史文件；成功或文件本就不存在都返回 `true`，删除失败返回 `false`。
-fn remove_history_file(path: &Path) -> bool {
+/// 仅清空内存中的历史缓冲（不触碰磁盘文件与只读状态）。
+fn clear_history_memory() {
+    if let Ok(mut h) = HISTORY.lock() {
+        h.clear();
+    }
+}
+
+/// 删除历史文件；成功或文件本就不存在都返回 `Ok(())`，删除失败返回错误原因。
+fn remove_history_file(path: &Path) -> Result<(), String> {
     match std::fs::remove_file(path) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => {
-            crate::utils::logger::log("quick_input", &format!("删除剪贴板历史文件失败: {error}"));
-            false
+            let message = format!("删除剪贴板历史文件失败: {error}");
+            crate::utils::logger::log("quick_input", &message);
+            Err(message)
         }
     }
 }
@@ -1289,14 +1354,20 @@ pub fn type_text_async(text: String) {
                 crate::automation::clipboard_selection::UnicodeInputResult::Failed => {}
             }
         }
-        let snapshot_sequence_before =
-            unsafe { crate::automation::clipboard_selection::clipboard_sequence_number() };
-        let original = unsafe { read_clipboard_text_sync() };
-        let original_image =
-            unsafe { crate::automation::clipboard_selection::read_clipboard_image() };
-        let snapshot_stable = snapshot_sequence_before
-            == unsafe { crate::automation::clipboard_selection::clipboard_sequence_number() };
-        if !snapshot_stable
+        use crate::automation::clipboard_selection::ClipboardWriteOutcome;
+        // 采集完整剪贴板快照（文本、图片、文件列表、富文本等全部格式），
+        // 粘贴完成后原样写回，不能只保留纯文本和位图。
+        let Some(snapshot) =
+            (unsafe { crate::automation::clipboard_selection::capture_clipboard_snapshot() })
+        else {
+            crate::utils::logger::log(
+                "quick_input",
+                "capture clipboard snapshot failed; skip input",
+            );
+            return;
+        };
+        if unsafe { crate::automation::clipboard_selection::clipboard_sequence_number() }
+            != snapshot.sequence
             || unsafe { crate::automation::clipboard_selection::foreground_window_handle() }
                 != target_hwnd
         {
@@ -1306,21 +1377,32 @@ pub fn type_text_async(text: String) {
             );
             return;
         }
-        // 写入目标文本
-        if !unsafe { crate::automation::clipboard_selection::set_clipboard_text_pub(&text) } {
-            crate::utils::logger::log("quick_input", "set_clipboard_text failed");
-            if snapshot_stable && (original.is_some() || original_image.is_some()) {
+        // 在持有剪贴板锁时再次校验快照序号后才写入目标文本
+        let write_sequence = match unsafe {
+            crate::automation::clipboard_selection::set_clipboard_text_pub(&text, snapshot.sequence)
+        } {
+            ClipboardWriteOutcome::Written(sequence) => sequence,
+            ClipboardWriteOutcome::Untouched => {
+                crate::utils::logger::log(
+                    "quick_input",
+                    "set_clipboard_text failed or clipboard changed; skip input",
+                );
+                return;
+            }
+            ClipboardWriteOutcome::Emptied(sequence) => {
+                crate::utils::logger::log("quick_input", "set_clipboard_text failed");
                 unsafe {
+                    // 清空成功后写入失败：此时剪贴板应为空（不是目标文本），
+                    // 恢复守卫必须按「空内容」校验，否则会误判被改写而拒绝恢复。
                     crate::automation::clipboard_selection::restore_clipboard_snapshot(
-                        original.as_deref(),
-                        original_image.as_deref(),
+                        &snapshot,
+                        sequence,
+                        Some(""),
                     );
                 }
+                return;
             }
-            return;
-        }
-        let write_sequence =
-            unsafe { crate::automation::clipboard_selection::clipboard_sequence_number() };
+        };
         if unsafe { crate::automation::clipboard_selection::foreground_window_handle() }
             != target_hwnd
         {
@@ -1329,8 +1411,9 @@ pub fn type_text_async(text: String) {
             {
                 unsafe {
                     crate::automation::clipboard_selection::restore_clipboard_snapshot(
-                        original.as_deref(),
-                        original_image.as_deref(),
+                        &snapshot,
+                        write_sequence,
+                        Some(text.as_str()),
                     );
                 }
             }
@@ -1359,16 +1442,12 @@ pub fn type_text_async(text: String) {
                 "quick_input",
                 "clipboard changed during paste; skip restoration",
             );
-        } else if !snapshot_stable {
-            crate::utils::logger::log(
-                "quick_input",
-                "clipboard changed while capturing snapshot; skip restoration",
-            );
-        } else if original.is_some() || original_image.is_some() {
+        } else {
             let restored = unsafe {
                 crate::automation::clipboard_selection::restore_clipboard_snapshot(
-                    original.as_deref(),
-                    original_image.as_deref(),
+                    &snapshot,
+                    write_sequence,
+                    Some(text.as_str()),
                 )
             };
             if !restored {
@@ -1384,52 +1463,6 @@ pub fn type_text_async(text: String) {
             PASTE_INFLIGHT.store(false, Ordering::SeqCst);
         }
     }
-}
-
-/// 同步读取剪贴板文本（用于保存原内容）。复用 keyboard.rs 的实现思路。
-unsafe fn read_clipboard_text_sync() -> Option<String> {
-    use windows::Win32::Foundation::HGLOBAL;
-    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
-
-    const CF_UNICODETEXT: u32 = 13;
-    const MAX_CLIPBOARD_U16: usize = 1024 * 1024;
-    if OpenClipboard(None).is_err() {
-        return None;
-    }
-    let result = (|| {
-        let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
-        if handle.is_invalid() {
-            return None;
-        }
-        let hmem = HGLOBAL(handle.0);
-        let ptr = GlobalLock(hmem);
-        if ptr.is_null() {
-            return None;
-        }
-        let size = GlobalSize(hmem);
-        let max_u16 = if size > 0 {
-            (size / 2).min(MAX_CLIPBOARD_U16)
-        } else {
-            0
-        };
-        if max_u16 == 0 {
-            let _ = GlobalUnlock(hmem);
-            return None;
-        }
-        let mut len = 0usize;
-        let mut p = ptr as *const u16;
-        while len < max_u16 && *p != 0 {
-            len += 1;
-            p = p.add(1);
-        }
-        let slice = std::slice::from_raw_parts(ptr as *const u16, len);
-        let text = String::from_utf16_lossy(slice);
-        let _ = GlobalUnlock(hmem);
-        Some(text)
-    })();
-    let _ = CloseClipboard();
-    result
 }
 
 // ─── 触发键名 ⇄ vk_code 转换 ────────────────────────────────────
@@ -1697,7 +1730,7 @@ mod tests {
     #[test]
     fn get_history_returns_latest_first() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
+        let _ = clear_history();
         push_history("first");
         push_history("second");
         push_history("second"); // 与最近一条相同 → 去重
@@ -1705,13 +1738,13 @@ mod tests {
         assert_eq!(hist.len(), 2);
         assert_eq!(hist[0].text, "second", "最新一条应排在最前");
         assert_eq!(hist[1].text, "first");
-        clear_history();
+        let _ = clear_history();
     }
 
     #[test]
     fn history_deduplicates_only_adjacent_entries() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
+        let _ = clear_history();
         push_history("first");
         push_history("second");
         push_history("first");
@@ -1724,14 +1757,14 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["first", "second", "first"]
         );
-        clear_history();
+        let _ = clear_history();
     }
 
     #[test]
     fn get_history_ignores_empty_push() {
         // push_history 只忽略真正空串（不 trim：复制的文本保留原样空格）
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
+        let _ = clear_history();
         push_history("");
         assert!(get_history().is_empty());
     }
@@ -1739,26 +1772,26 @@ mod tests {
     #[test]
     fn history_enabled_switch_blocks_and_resumes_recording() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
-        set_history_limit(HISTORY_DEFAULT_LIMIT);
+        let _ = clear_history();
+        let _ = set_history_limit(HISTORY_DEFAULT_LIMIT);
 
-        set_history_enabled(false);
+        let _ = set_history_enabled(false);
         assert!(!get_history_enabled());
         push_history("disabled");
         assert!(get_history().is_empty());
 
-        set_history_enabled(true);
+        let _ = set_history_enabled(true);
         assert!(get_history_enabled());
         push_history("enabled");
         assert_eq!(get_history()[0].text, "enabled");
-        clear_history();
+        let _ = clear_history();
     }
 
     #[test]
     fn get_history_respects_max_cap() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
-        set_history_limit(HISTORY_MAX);
+        let _ = clear_history();
+        let _ = set_history_limit(HISTORY_MAX);
         for i in 0..25 {
             push_history(&format!("item-{}", i));
         }
@@ -1766,15 +1799,15 @@ mod tests {
         assert_eq!(hist.len(), 20, "超出上限后应裁剪为 HISTORY_MAX 条");
         assert_eq!(hist[0].text, "item-24", "最新一条应保留");
         assert_eq!(hist[19].text, "item-5", "最旧一条应被裁剪");
-        clear_history();
-        set_history_limit(HISTORY_DEFAULT_LIMIT);
+        let _ = clear_history();
+        let _ = set_history_limit(HISTORY_DEFAULT_LIMIT);
     }
 
     #[test]
     fn history_limit_zero_disables_and_trims_to_latest() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
-        set_history_limit(3);
+        let _ = clear_history();
+        let _ = set_history_limit(3);
         push_history("one");
         push_history("two");
         push_history("three");
@@ -1784,12 +1817,12 @@ mod tests {
         assert_eq!(hist[0].text, "four");
         assert_eq!(hist[2].text, "two");
 
-        set_history_limit(0);
+        let _ = set_history_limit(0);
         assert_eq!(get_history_limit(), 0);
         assert!(get_history().is_empty());
         push_history("ignored");
         assert!(get_history().is_empty());
-        set_history_limit(HISTORY_DEFAULT_LIMIT);
+        let _ = set_history_limit(HISTORY_DEFAULT_LIMIT);
     }
 
     /// 快速输入工具停用后必须停止收集剪贴板历史。
@@ -1809,9 +1842,9 @@ mod tests {
         }
         let _restore = ToolEnabledGuard(is_tool_enabled());
 
-        clear_history();
-        set_history_limit(HISTORY_DEFAULT_LIMIT);
-        set_history_enabled(true);
+        let _ = clear_history();
+        let _ = set_history_limit(HISTORY_DEFAULT_LIMIT);
+        let _ = set_history_enabled(true);
 
         push_history("before-disable");
         assert_eq!(get_history().len(), 1);
@@ -1834,7 +1867,7 @@ mod tests {
             "重新启用后应恢复收集"
         );
 
-        clear_history();
+        let _ = clear_history();
     }
 
     /// 持久化往返：加密写入后能解密读回，内容一致
@@ -1899,7 +1932,7 @@ mod tests {
     #[test]
     fn history_persistence_filters_and_caps() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_history_limit(HISTORY_MAX);
+        let _ = set_history_limit(HISTORY_MAX);
         let tmp =
             std::env::temp_dir().join(format!("levitaire_test_hist_cap_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
@@ -1925,13 +1958,13 @@ mod tests {
         assert_eq!(loaded.last().unwrap().text, "t24", "最新一条应保留");
 
         let _ = std::fs::remove_dir_all(&tmp);
-        set_history_limit(HISTORY_DEFAULT_LIMIT);
+        let _ = set_history_limit(HISTORY_DEFAULT_LIMIT);
     }
 
     #[test]
     fn history_persistence_deduplicates_adjacent_entries_only() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_history_limit(HISTORY_MAX);
+        let _ = set_history_limit(HISTORY_MAX);
         let tmp = std::env::temp_dir().join(format!(
             "levitaire_test_hist_adjacent_{}",
             std::process::id()
@@ -1973,7 +2006,7 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
-        set_history_limit(HISTORY_DEFAULT_LIMIT);
+        let _ = set_history_limit(HISTORY_DEFAULT_LIMIT);
     }
 
     /// 文件存在但读不出来（占用 / 权限 / IO）时必须报告只读，而不是返回空历史：
@@ -2035,7 +2068,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 删除失败（例如路径被占用）必须如实返回 false，让 clear_history 保持只读。
+    /// 删除失败（例如路径被占用）必须如实返回错误，让 clear_history 保持只读。
     #[test]
     fn remove_history_file_reports_failure_and_keeps_the_path() {
         let dir =
@@ -2046,11 +2079,11 @@ mod tests {
         // 目录占位：remove_file 必定失败。
         std::fs::create_dir_all(&path).unwrap();
 
-        assert!(!remove_history_file(&path), "删除目录必须报告失败");
+        assert!(remove_history_file(&path).is_err(), "删除目录必须报告失败");
         assert!(path.is_dir(), "失败时不能动原路径");
 
         let _ = std::fs::remove_dir_all(&path);
-        assert!(remove_history_file(&path), "文件本就不存在视为已删除");
+        assert!(remove_history_file(&path).is_ok(), "文件本就不存在视为已删除");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2064,13 +2097,13 @@ mod tests {
         // 目录占位模拟「文件在、但读取失败」。
         std::fs::create_dir_all(&path).unwrap();
 
-        set_history_enabled(true);
+        let _ = set_history_enabled(true);
         load_history();
         assert!(history_storage_notice().is_some(), "必须暴露只读原因");
         assert!(!history_write_allowed(), "只读期间禁止写回");
 
         let _ = std::fs::remove_dir_all(&path);
-        clear_history();
+        let _ = clear_history();
         assert!(history_storage_notice().is_none());
         assert!(history_write_allowed(), "清空后应恢复可写");
     }
@@ -2085,13 +2118,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&path);
         std::fs::write(&path, "not valid content").unwrap();
 
-        set_history_enabled(true);
+        let _ = set_history_enabled(true);
         load_history();
         let notice = history_storage_notice().expect("损坏备份后必须提示用户");
         assert!(notice.contains("已备份"), "提示应说明已备份: {notice}");
         assert!(history_write_allowed(), "损坏已备份后应允许继续写入");
 
-        clear_history();
+        let _ = clear_history();
         assert!(history_storage_notice().is_none());
     }
 
@@ -2124,7 +2157,7 @@ mod tests {
     #[test]
     fn load_history_restores_persisted_items() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
+        let _ = clear_history();
         let path = history_path();
         let _ = std::fs::remove_file(&path);
 
@@ -2148,15 +2181,15 @@ mod tests {
         assert_eq!(hist.len(), 1);
         assert_eq!(hist[0].text, "persisted", "load 应恢复文件中的历史");
 
-        clear_history();
+        let _ = clear_history();
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
     fn favorite_pins_item_to_front_and_survives_trim() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
-        set_history_limit(3);
+        let _ = clear_history();
+        let _ = set_history_limit(3);
         push_history("one");
         push_history("two");
         push_history("three");
@@ -2181,14 +2214,14 @@ mod tests {
         let texts: Vec<&str> = history.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(texts, vec!["six", "five", "four"]);
 
-        clear_history();
-        set_history_limit(HISTORY_DEFAULT_LIMIT);
+        let _ = clear_history();
+        let _ = set_history_limit(HISTORY_DEFAULT_LIMIT);
     }
 
     #[test]
     fn favorite_is_idempotent_and_marks_all_duplicates() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
+        let _ = clear_history();
         push_history("first");
         push_history("second");
         push_history("first"); // 非相邻重复项
@@ -2202,58 +2235,58 @@ mod tests {
 
         // 已经是收藏态时再次收藏不产生变更
         assert!(!set_history_favorite("first", true));
-        clear_history();
+        let _ = clear_history();
     }
 
     #[test]
     fn remove_history_item_deletes_specific_text() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
+        let _ = clear_history();
         push_history("one");
         push_history("two");
         push_history("three");
 
-        assert!(remove_history_item("two"));
+        assert!(remove_history_item("two").unwrap());
         let history = get_history();
         let texts: Vec<&str> = history.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(texts, vec!["three", "one"]);
 
-        assert!(!remove_history_item("missing"));
-        clear_history();
+        assert!(!remove_history_item("missing").unwrap());
+        let _ = clear_history();
     }
 
     #[test]
     fn remove_history_item_removes_favorited_and_duplicate_occurrences() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
+        let _ = clear_history();
         push_history("secret");
         push_history("other");
         push_history("secret"); // 非相邻重复项
         set_history_favorite("secret", true);
 
-        assert!(remove_history_item("secret"));
+        assert!(remove_history_item("secret").unwrap());
         let history = get_history();
         let texts: Vec<&str> = history.iter().map(|item| item.text.as_str()).collect();
         assert_eq!(texts, vec!["other"], "删除应清除全部同文本记录");
 
-        clear_history();
+        let _ = clear_history();
     }
 
     #[test]
     fn removing_last_item_leaves_empty_history() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        clear_history();
+        let _ = clear_history();
         push_history("only");
-        assert!(remove_history_item("only"));
+        assert!(remove_history_item("only").unwrap());
         assert!(get_history().is_empty());
-        clear_history();
+        let _ = clear_history();
     }
 
     /// 收藏状态应随持久化文件往返保留，旧版文件缺失 favorite 字段时按 false 读取
     #[test]
     fn favorite_persists_through_roundtrip_and_old_file_loads_as_false() {
         let _guard = HISTORY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        set_history_limit(HISTORY_MAX);
+        let _ = set_history_limit(HISTORY_MAX);
         let tmp =
             std::env::temp_dir().join(format!("levitaire_test_hist_fav_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp);
@@ -2291,7 +2324,7 @@ mod tests {
         assert!(loaded[1].favorite);
 
         let _ = std::fs::remove_dir_all(&tmp);
-        set_history_limit(HISTORY_DEFAULT_LIMIT);
+        let _ = set_history_limit(HISTORY_DEFAULT_LIMIT);
     }
 
     /// 源码级哨兵：`begin_wheel_inner` 每次唤起都要按「光标所在显示器」重算并下发窗口物理尺寸。

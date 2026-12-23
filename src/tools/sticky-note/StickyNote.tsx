@@ -331,6 +331,11 @@ function StickyNote() {
   const [note, setNote] = useState<StickyNote | null>(null);
   // 读取失败（且便签确实还在）时进入可重试的失败态，见下方 loadNote
   const [loadFailed, setLoadFailed] = useState(false);
+  // 供 scheduleResize（保持引用稳定，避免因依赖变化在手动模式恢复前重新排定时器）读取
+  const noteRef = useRef(note);
+  noteRef.current = note;
+  const loadFailedRef = useRef(loadFailed);
+  loadFailedRef.current = loadFailed;
   const [colorId, setColorId] = useState<string>("yellow");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [isEmpty, setIsEmpty] = useState(true);
@@ -368,6 +373,22 @@ function StickyNote() {
    */
   const windowFocusedRef = useRef(true);
   const latestTextRef = useRef("");
+  /** 是否有未成功落盘的正文修改：保存成功才清除（保存失败后失焦 / 关闭仍能补存） */
+  const dirtyRef = useRef(false);
+  /** 磁盘上最后一次成功保存 / 载入的正文：内容改回它时无需再写盘；null = 未知（须写入） */
+  const savedContentRef = useRef<string | null>("");
+  /** 正在保存中的正文内容：同一内容在飞时不重复发请求（失焦 / 关闭会再次触发 flushSave） */
+  const inFlightContentRef = useRef<string | null>(null);
+  /** 保存请求序号：只有最后发起的那次能清脏标记 / 报保存失败（旧请求晚到不算数） */
+  const saveSeqRef = useRef(0);
+  /** 已成功落盘内容对应的最大请求序号：乱序响应时只认序号更大的那次，避免基准回退 */
+  const savedContentSeqRef = useRef(0);
+  /** 最近一次保存请求的结果（true=已落盘 / 无待写内容）：收起流程等它落定 */
+  const savePromiseRef = useRef<Promise<boolean>>(Promise.resolve(true));
+  /** 仍在飞的保存请求：序号 → 结果 Promise。既用于判断「是否还有更早请求」，也用于等它们落定后补存 */
+  const inFlightPromisesRef = useRef<Map<number, Promise<boolean>>>(new Map());
+  /** flushSave 的稳定引用（在飞请求回调里延迟补存时用，避免自引用依赖环） */
+  const flushSaveRef = useRef<() => Promise<boolean>>(() => Promise.resolve(true));
   const saveTimerRef = useRef<number | null>(null);
   const resizeTimerRef = useRef<number | null>(null);
   const lastHeightRef = useRef(0);
@@ -383,12 +404,16 @@ function StickyNote() {
    *   所以 flushSave 本身不检查它。
    */
   const closingRef = useRef(false);
+  /** 收起命令已实际发出（窗口随时可能被销毁）：此时才绕过防抖立刻冲盘 */
+  const collectSentRef = useRef(false);
   /** 删除请求在飞/已成功：此时任何 update_sticky_note_content 都没有意义。 */
   const deletingRef = useRef(false);
   /** 我们刚下发过 setSize 的时刻；此刻到期的 resize 事件是回声，不当用户操作处理 */
   const programmaticResizeUntilRef = useRef(0);
   const sizeSaveTimerRef = useRef<number | null>(null);
   const [notice, setNotice] = useState<{ text: string; tone: "error" | "ok" } | null>(null);
+  /** 收起请求已发出：锁定编辑区，避免等后端销毁期间的新输入随窗口销毁丢失 */
+  const [collecting, setCollecting] = useState(false);
   const noticeTimerRef = useRef<number | null>(null);
 
   /**
@@ -538,6 +563,11 @@ function StickyNote() {
   const scheduleResize = useCallback(
     (force = false) => {
       if (manualModeRef.current) return;
+      // 正文加载中（尚未拿到便签数据，也还没恢复手动尺寸模式）：此时页面是加载占位 /
+      // 提示卡片，按它量高会把原本是手动尺寸的窗口缩成一小条且无法恢复 —— 加载提示
+      // 用固定紧凑卡片在现有窗口里展示，不因此触发窗口量高。读取失败分支的卡片由
+      // adoptManualModeFromWindow 明确判定为自动高度后才量。
+      if (!noteRef.current && !loadFailedRef.current) return;
       if (resizeTimerRef.current) window.clearTimeout(resizeTimerRef.current);
       resizeTimerRef.current = window.setTimeout(() => {
         resizeTimerRef.current = null;
@@ -745,6 +775,7 @@ function StickyNote() {
       () => scheduleResize(),
     );
     latestTextRef.current = note.content;
+    savedContentRef.current = note.content;
     setIsEmpty(note.content.trim().length === 0);
     scheduleResize();
   }, [note, scheduleResize]);
@@ -768,25 +799,132 @@ function StickyNote() {
     if (touched) scheduleResize();
   }, [imagesDir, scheduleResize]);
 
-  /** 保存正文（防抖） */
-  const flushSave = useCallback(() => {
+  /**
+   * 保存正文（防抖 / 失焦 / 收起前调用）。
+   *
+   * 返回「当前正文是否已经落盘」的 Promise：收起流程必须等它 —— 保存失败（内容超限、
+   * 磁盘满等）时不能把窗口收掉，否则未保存的正文会随窗口销毁丢失。
+   */
+  const flushSave = useCallback((): Promise<boolean> => {
+    // 正文尚未水合（读取中 / 读取失败）时 latestTextRef 还是空串：此时冲盘会把磁盘上的
+    // 正文覆盖成空。close-requested 监听挂载即注册，Alt+F4 可能早于加载完成 —— 所有
+    // 调用方统一在这里挡住。
+    if (!hydratedRef.current) return Promise.resolve(true);
     if (saveTimerRef.current) {
       window.clearTimeout(saveTimerRef.current);
       saveTimerRef.current = null;
     }
+    // 没有未落盘的修改就不写：避免失焦 / 关闭时白写 notes.json、抬高 updatedAt。
+    // 保存失败时 dirtyRef 保持 true，下一次失焦 / 关闭会再试一次。
+    if (!dirtyRef.current) return Promise.resolve(true);
+    // 改回与磁盘一致的内容、且没有别的保存还在飞：没有差异，清掉脏标记直接返回
+    // （避免无谓写盘 / 保存失败提示）。若有在飞保存，它落地后会把磁盘改成别的版本，
+    // 所以仍要把当前内容再写一次 —— 请求按发送顺序落地，后发的当前内容才是最终状态。
+    if (
+      latestTextRef.current === savedContentRef.current &&
+      inFlightContentRef.current === null &&
+      inFlightPromisesRef.current.size === 0
+    ) {
+      dirtyRef.current = false;
+      return Promise.resolve(true);
+    }
     // 删除在飞/已成功时不再写：否则会在窗口关闭前撞上「便利贴不存在」，
     // 给用户弹一条没有意义的「保存失败」。删除失败会在 catch 里复位并补一次 flush。
-    if (deletingRef.current) return;
+    if (deletingRef.current) return Promise.resolve(true);
     const id = noteIdRef.current;
-    void invoke("update_sticky_note_content", { id, content: latestTextRef.current }).catch(
-      (err) => {
+    const content = latestTextRef.current;
+    // 同一内容已经在保存中：失焦 / 关闭触发的冲盘不重复发（会白写一份 notes.json、
+    // 抬高 updatedAt 并多广播一次列表刷新），复用那次请求的结果
+    if (inFlightContentRef.current === content) return savePromiseRef.current;
+    const seq = ++saveSeqRef.current;
+    inFlightContentRef.current = content;
+    // 用 then(onOk, onErr) 而不是 .then().catch()：失败分支直接挂在请求 Promise 上，
+    // 与后续「收起失败」等提示保持发起顺序（少一层中转 Promise），避免旧的保存失败
+    // 提示晚一拍把收起失败的提示覆盖掉。
+    const request = invoke("update_sticky_note_content", { id, content });
+    const result = request.then(
+      (): boolean => {
+        inFlightPromisesRef.current.delete(seq);
+        // 每次成功写盘记录已落盘内容，但只认序号更大的那次：若响应乱序，较早请求的
+        // 响应晚到不能把已落盘基准改回旧内容（后端按请求顺序落盘，较大序号才是最终）。
+        if (seq > savedContentSeqRef.current) {
+          savedContentSeqRef.current = seq;
+          savedContentRef.current = content;
+        }
+        // 只有最后发起的那次保存才代表当前状态：更早请求晚到时不能清脏标记
+        // （用户可能已把正文改回旧值，而更新那次请求还没落地）。
+        if (seq !== saveSeqRef.current) {
+          // 更早请求落定后，若当前内容与磁盘仍不一致、且已没有在飞/排队的保存，补存一次
+          if (
+            dirtyRef.current &&
+            inFlightPromisesRef.current.size === 0 &&
+            saveTimerRef.current === null &&
+            latestTextRef.current !== savedContentRef.current
+          ) {
+            saveTimerRef.current = window.setTimeout(() => {
+              saveTimerRef.current = null;
+              void flushSaveRef.current();
+            }, 0);
+          }
+          return true;
+        }
+        inFlightContentRef.current = null;
+        if (latestTextRef.current === content) dirtyRef.current = false;
+        return true;
+      },
+      (err): boolean => {
+        inFlightPromisesRef.current.delete(seq);
         console.error("保存便利贴失败:", err);
+        // 结果以最后发起的那次为准：旧请求的失败只留日志，不动 inFlight / 提示。
+        // 返回 true 表示「不据此中止收起流程」—— 更新的保存还在飞，由它决定结果。
+        if (seq !== saveSeqRef.current) return true;
+        inFlightContentRef.current = null;
+        // 这份内容本就与磁盘一致（用户改回已保存内容，失败的只是中间版本）：
+        // 没有未落盘的差异，不弹「保存失败」误导用户。仅当没有更早请求还在飞时才可
+        // 清脏 —— 否则那个旧请求成功落地后会把磁盘改成别的版本，当前内容仍需重写。
+        if (content === savedContentRef.current && inFlightPromisesRef.current.size === 0) {
+          if (latestTextRef.current === content) dirtyRef.current = false;
+          return true;
+        }
+        // 与磁盘一致、但仍有更早的请求在飞：不清脏（旧请求落地可能改磁盘）；返回 false
+        // 让收起流程中止，避免对同一失败立即重入发出请求风暴。收起流程里若因此被静默
+        // 中止，用户按 Esc / 收起会毫无反应 —— 此时补一条提示；并等在飞请求全部落定后
+        // 按最终状态自动补存一次。
+        if (content === savedContentRef.current) {
+          if (closingRef.current) showNotice("保存失败：仍有保存未完成，请重试");
+          const pending = Array.from(inFlightPromisesRef.current.values());
+          if (pending.length > 0) {
+            void Promise.all(pending).then(() => {
+              if (
+                dirtyRef.current &&
+                inFlightPromisesRef.current.size === 0 &&
+                saveTimerRef.current === null &&
+                latestTextRef.current !== savedContentRef.current
+              ) {
+                saveTimerRef.current = window.setTimeout(() => {
+                  saveTimerRef.current = null;
+                  void flushSaveRef.current();
+                }, 0);
+              }
+            });
+          }
+          return false;
+        }
+        // 已被更新的内容取代：旧失败不再代表当前状态，避免新内容已存住却弹「保存失败」。
+        // 收起流程中若更新后的内容还在待保存，返回 true 让 finish 继续等最新保存结果，
+        // 而不是静默中止收起。
+        if (latestTextRef.current !== content) return closingRef.current;
         // 磁盘满 / 内容超限（后端上限 10 万字符）等失败以前只打日志、用户零感知，
         // 以为已经存住了，刷新后内容回退甚至永久丢失。
         showNotice(`保存失败：${typeof err === "string" ? err : "请检查磁盘空间"}`);
+        return false;
       },
     );
+    inFlightPromisesRef.current.set(seq, result);
+    savePromiseRef.current = result;
+    return result;
   }, [showNotice]);
+  flushSaveRef.current = flushSave;
 
   const scheduleSave = useCallback(() => {
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
@@ -804,13 +942,55 @@ function StickyNote() {
     };
   }, [win, flushSave]);
 
+  // 原生关闭失败（如 notes.json 只读导致 visible=false 写不进去）：后端保持窗口不隐藏
+  // 并定向发来原因；必须提示用户，否则按 Alt+F4 毫无反应、只会反复按。
+  useEffect(() => {
+    const unlisten = win.listen<string>("sticky-note-close-failed", (event) => {
+      const reason =
+        typeof event.payload === "string" && event.payload ? event.payload : "请检查磁盘空间";
+      showNotice(`收起失败：${reason}`);
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, [win, showNotice]);
+
+  // 后端销毁窗口失败、降级为隐藏时（页面仍存活）：复位收起 / 删除状态，重新唤出后
+  // 编辑区仍可输入，不会卡在 contentEditable=false / closingRef=true。
+  // 若 payload 为 "deleted"（记录已删除、窗口只是没能销毁）：不能再开放编辑，保持锁定
+  // 并提示，等待后端后台重试销毁或用户关闭窗口。
+  useEffect(() => {
+    const unlisten = win.listen<string>("sticky-note-still-alive", (event) => {
+      if (event.payload === "deleted") {
+        closingRef.current = true;
+        collectSentRef.current = true;
+        deletingRef.current = true;
+        setCollecting(true);
+        showNotice("便利贴已删除");
+        return;
+      }
+      closingRef.current = false;
+      collectSentRef.current = false;
+      deletingRef.current = false;
+      setCollecting(false);
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, [win, showNotice]);
+
   const onInput = useCallback(() => {
     const text = readEditorText(editorRef.current);
     latestTextRef.current = text;
+    dirtyRef.current = true;
     setIsEmpty(text.trim().length === 0);
-    scheduleSave();
+    // 收起命令已发出（窗口随时会被销毁）或窗口已失焦（异步插图在失焦后才完成插入）：
+    // 这段时间的输入立即落盘，不等 500ms 防抖 —— 窗口先被销毁时挂起的计时器会随页面
+    // 一起消失。收起等待保存期间仍走防抖，避免逐字发 IPC 风暴。
+    if (collectSentRef.current || !windowFocusedRef.current) flushSave();
+    else scheduleSave();
     scheduleResize();
-  }, [scheduleSave, scheduleResize]);
+  }, [flushSave, scheduleSave, scheduleResize]);
 
   /**
    * 把一张**已经落盘**的便签图片插到光标处（粘贴 / 拖入共用一条通路）。
@@ -845,8 +1025,11 @@ function StickyNote() {
       );
       insertAtCaret(editor, img);
       onInput();
+      // 异步图片导入可能在窗口未聚焦（如启动恢复的便签窗）时完成：立刻落盘，不等
+      // 500ms 防抖 —— 防抖中途窗口被管理窗收起销毁，刚插入的图片令牌就会丢。
+      flushSave();
     },
-    [onInput, scheduleResize],
+    [flushSave, onInput, scheduleResize],
   );
 
   /**
@@ -929,6 +1112,15 @@ function StickyNote() {
     const handler = () => syncImageCaret();
     const onBlur = () => {
       windowFocusedRef.current = false;
+      // 窗口级失焦不会触发正文的 DOM blur（WebView2 不摘 activeElement），而管理窗的
+      // 「收起 / 收起全部」由后端直接 destroy 便签窗、不经过 close-requested 的冲盘。
+      // 用户从便签窗点到管理窗时便签窗先失焦：有未落盘的修改就立刻冲盘，不等计时器、
+      // 也不依赖销毁前还能再发一次 IPC。
+      // 用 dirtyRef 而不是「计时器还挂着」：上一次保存失败时计时器已清空，但内容仍未
+      // 落盘，失焦必须补存，否则管理窗随后 destroy 会把刚输入的字丢掉。
+      // 没有修改时不冲：否则每次切走窗口都重写 notes.json、刷新 updatedAt 并广播列表。
+      // 未水合（正文尚未载入）时判断为未修改，不会用空的 latestTextRef 覆盖磁盘正文。
+      if (dirtyRef.current) flushSave();
       handler();
     };
     const onFocus = () => {
@@ -946,7 +1138,7 @@ function StickyNote() {
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("focus", onFocus);
     };
-  }, [note, syncImageCaret]);
+  }, [note, syncImageCaret, flushSave]);
 
   /**
    * 点图片：把光标放到图片**之后**，并立即点亮图片行光标条。
@@ -979,18 +1171,59 @@ function StickyNote() {
     [showNotice],
   );
 
-  /** 右键图片：从正文里删掉这张图，并删除磁盘文件 */
+  /**
+   * 右键图片：从正文里删掉这张图，正文落盘成功后再删除磁盘文件。
+   *
+   * 先删文件会留下坏图：正文可能延迟 500ms 保存或保存失败，磁盘上的旧正文仍引用
+   * 已删文件，重开便签就只剩破图且原图找不回。所以等保存落定后以**磁盘正文**
+   * （savedContentRef）为准：仍引用这张图就绝不删文件，并把节点放回原位；只有磁盘
+   * 正文确实不再引用、且正文里也没有（未被撤销恢复）时才删文件。
+   */
   const removeNoteImage = useCallback(
     (img: HTMLImageElement, rel: string) => {
+      const parent = img.parentNode;
+      const nextSibling = img.nextSibling;
       img.remove();
       onInput();
       syncImageCaret();
-      void invoke("delete_sticky_note_image", { id: noteIdRef.current, rel }).catch((err) => {
-        console.error("删除便利贴图片失败:", err);
-        showNotice(`图片已从正文移除，但文件删除失败：${errorDetail(err)}`);
+      void flushSave().then(async () => {
+        // 等所有在飞保存落定：本次保存可能已被更新的内容取代，不能拿中间状态
+        // 决定删文件或把图片节点插回去。
+        let pending = Array.from(inFlightPromisesRef.current.values());
+        while (pending.length > 0) {
+          await Promise.all(pending);
+          pending = Array.from(inFlightPromisesRef.current.values());
+        }
+        const editor = editorRef.current;
+        const stillInEditor =
+          !!editor &&
+          Array.from(editor.querySelectorAll("img[data-note-img]")).some(
+            (node) => node.getAttribute("data-note-img") === rel,
+          );
+        const saved = savedContentRef.current;
+        // saved 为 null 表示磁盘正文未知（收起失败等），按「仍引用」处理，宁可保留文件
+        const referencedOnDisk = saved === null || saved.includes(`[[img:${rel}]]`);
+        if (referencedOnDisk) {
+          if (!stillInEditor && parent && img.parentNode === null) {
+            if (nextSibling && nextSibling.parentNode === parent) {
+              parent.insertBefore(img, nextSibling);
+            } else {
+              parent.appendChild(img);
+            }
+            onInput();
+            syncImageCaret();
+          }
+          return;
+        }
+        // 撤销等操作让正文重新引用了这张图：不删文件，留给后续保存决定
+        if (stillInEditor) return;
+        void invoke("delete_sticky_note_image", { id: noteIdRef.current, rel }).catch((err) => {
+          console.error("删除便利贴图片失败:", err);
+          showNotice(`图片文件删除失败：${errorDetail(err)}`);
+        });
       });
     },
-    [onInput, showNotice, syncImageCaret],
+    [flushSave, onInput, showNotice, syncImageCaret],
   );
 
   /**
@@ -1051,6 +1284,9 @@ function StickyNote() {
     if (editor && text) {
       // 先插入文本并把光标移到文本之后，随后 insertImages 的光标插入会接在文本后面
       insertAtCaret(editor, editor.ownerDocument.createTextNode(text));
+      // onPaste 拦截了默认行为，浏览器不会再触发 input：必须手动通知内容已改，
+      // 否则这段文字既不在 latestTextRef 里也没标脏，失焦 / 关闭会被当成未修改丢掉。
+      onInput();
     }
     if (rejected.size > 0) {
       showNotice(`不支持的图片格式：${[...rejected].join(" / ")}（只支持 PNG / JPG / GIF / BMP）`);
@@ -1176,18 +1412,55 @@ function StickyNote() {
     // ★ 不能把「已请求收起」当成「已销毁」：destroy 是异步投递，命令返回时窗口
     //   不一定已经关掉。因此这里只标记「收起中」，flushSave 照常工作；仅卸载兜底
     //   跳过那一次多余 flush。请求失败则复位，保证窗口还在时继续保存。
+    if (closingRef.current) return;
     closingRef.current = true;
-    // 携带最新正文落盘，避免防抖保存尚未触发窗口即被销毁而丢字
-    void invoke("collect_sticky_note", {
-      id: noteIdRef.current,
-      content: latestTextRef.current,
-    }).catch((error) => {
-      closingRef.current = false;
-      console.error("收起便利贴失败:", error);
-      showNotice(
-        `收起失败：${typeof error === "string" ? error : "请检查磁盘空间"}`,
-      );
-    });
+    // 先把最新正文写盘并**等它落定**，成功后再收起窗口。正文不随收起命令一起传：
+    // 收起请求等后端事务锁期间的新输入不能被旧快照覆盖，且独立的 update 命令即使
+    // 晚于窗口销毁到达，只要记录还在就会落盘。
+    // 保存失败（内容超限 / 磁盘满）时绝不能收掉窗口，否则未保存的正文随窗口销毁丢失。
+    const finish = (saved: boolean) => {
+      if (!hydratedRef.current) {
+        // 正文尚未水合：flushSave 会立即返回 true 但不清 dirty，继续循环会自旋；
+        // 此时也没有可落盘的正文，放弃这次收起。
+        closingRef.current = false;
+        collectSentRef.current = false;
+        setCollecting(false);
+        return;
+      }
+      if (deletingRef.current) {
+        // 删除进行中：收起流程让位给删除（flushSave 在 deleting 时会立即返回 true，
+        // 继续循环会形成「dirty 仍为真 → flush 立刻 resolve → 再进 finish」的自旋）
+        closingRef.current = false;
+        collectSentRef.current = false;
+        setCollecting(false);
+        return;
+      }
+      if (!saved) {
+        closingRef.current = false;
+        collectSentRef.current = false;
+        setCollecting(false);
+        return;
+      }
+      if (dirtyRef.current || inFlightContentRef.current !== null) {
+        // 等保存期间又有新输入 / 还有保存在飞：继续等最新内容落盘
+        void flushSave().then(finish);
+        return;
+      }
+      // 保存已全部落盘：锁定编辑区并发起收起；失败时解锁并提示
+      setCollecting(true);
+      collectSentRef.current = true;
+      void invoke("collect_sticky_note", { id: noteIdRef.current }).catch((error) => {
+        closingRef.current = false;
+        collectSentRef.current = false;
+        setCollecting(false);
+        // 收起失败后窗口仍在，期间可能有独立的正文保存落地：把已落盘基准置为未知，
+        // 确保之后任何修改（包括改回旧内容）都会重新写盘。
+        savedContentRef.current = null;
+        console.error("收起便利贴失败:", error);
+        showNotice(`收起失败：${typeof error === "string" ? error : "请检查磁盘空间"}`);
+      });
+    };
+    void flushSave().then(finish);
   };
 
   const addNew = async () => {
@@ -1214,11 +1487,11 @@ function StickyNote() {
         closingRef.current = false;
         deletingRef.current = false;
         console.error("删除便利贴失败:", error);
-        showNotice(
-          `删除失败：${typeof error === "string" ? error : "请检查磁盘空间"}`,
-        );
-        // 请求期间可能又有输入；删除没成功，补一次落盘。
-        flushSave();
+        // 先补一次落盘（请求期间可能又有输入），再显示删除失败：避免保存失败的提示
+        // 后到把「删除失败」原因覆盖掉（删除失败是用户更该看到的结果）。
+        void flushSave().then(() => {
+          showNotice(`删除失败：${typeof error === "string" ? error : "请检查磁盘空间"}`);
+        });
       });
       return;
     }
@@ -1247,7 +1520,23 @@ function StickyNote() {
     // 读取失败（便签确实还在）时给一个可操作的小卡片：否则这张便签会永远停在
     // 「看不见内容的空窗」状态，用户既看不到内容、也不知道发生了什么。
     if (!loadFailed) {
-      return <div ref={rootRef} className="sn-window" data-loading="true" />;
+      // 加载期间若有提示（如 Alt+F4 收起失败），必须显示出来：透明空窗（height:0）
+      // 会让提示在过期前始终不可见，用户只看到按 Alt+F4 毫无反应。
+      if (!notice) {
+        return <div ref={rootRef} className="sn-window" data-loading="true" />;
+      }
+      return (
+        <div
+          ref={rootRef}
+          className="sn-window"
+          data-manual={manualMode ? "true" : undefined}
+          onMouseDown={startNoteDrag}
+        >
+          <article className="sn-card is-empty" style={paperStyle}>
+            {noticeBar}
+          </article>
+        </div>
+      );
     }
     return (
       <div
@@ -1324,7 +1613,7 @@ function StickyNote() {
             <div
               ref={editorRef}
               className="sn-editor"
-              contentEditable
+              contentEditable={!collecting}
               suppressContentEditableWarning
               role="textbox"
               aria-multiline
@@ -1337,12 +1626,16 @@ function StickyNote() {
               onMouseUp={syncImageCaret}
               onKeyUp={syncImageCaret}
               onBlur={() => {
-                flushSave();
+                // 只有还有未落盘的修改才冲：点纸色点 / 工具按钮这类窗口内失焦不该重写
+                // notes.json、刷新 updatedAt 并向管理窗广播一次列表变化。
+                if (dirtyRef.current) flushSave();
                 syncImageCaret();
               }}
               onKeyDown={(event) => {
                 // Esc 收起
                 if (event.key === "Escape") {
+                  // 输入法组合态（候选窗打开）下的 Esc 是取消候选词，不是收起便签
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                   event.preventDefault();
                   (event.target as HTMLElement).blur();
                   collect();

@@ -288,6 +288,7 @@ function ScreenshotTool() {
     cancel: cancelOcrOptimize,
     isLoading: ocrAiLoading,
     optimizedText: ocrOptimizedText,
+    truncated: ocrAiTruncated,
     errorMessage: ocrAiError,
     checkAiConfig,
   } = useAiOptimize();
@@ -338,6 +339,8 @@ function ScreenshotTool() {
   const [error, setError] = useState<string | null>(null);
   const [ocrText, setOcrText] = useState<string | null>(null);
   const [ocrSelection, setOcrSelection] = useState("");
+  // 上一次翻译结果不完整（截断/流中断）：在面板内持久提示，直到下一次翻译或重新识别
+  const [ocrIncompleteNotice, setOcrIncompleteNotice] = useState(false);
   const [ocrPanelPosition, setOcrPanelPosition] = useState<PanelPosition | null>(null);
   const [searchEngine, setSearchEngine] = useState<SearchEngineId>(DEFAULT_SEARCH_ENGINE);
   // OCR 文本翻译：translating 控制 UI，ref 供事件回调和同步判断使用
@@ -345,6 +348,9 @@ function ScreenshotTool() {
   const ocrTranslatingRef = useRef(false);
   // 翻译前原文：取消/失败时恢复，避免流式字幕残留在文本框里
   const ocrTextBeforeTranslateRef = useRef("");
+  // 上一次翻译结果不完整（截断/中断）时保存的原文：再次翻译必须基于原文，
+  // 否则会把半截译文当成输入再翻一遍。
+  const ocrTruncatedSourceRef = useRef<string | null>(null);
   // 翻译会话代次：新 OCR / 重置 / 关面板时自增，让仍卡在配置查询里的调用作废
   const ocrTranslateSessionRef = useRef(0);
   const [toolbarAbove, setToolbarAbove] = useState(false);
@@ -747,7 +753,18 @@ function ScreenshotTool() {
   // 会继续跑完并消耗接口额度。
   const abortOcrTranslation = useCallback(() => {
     ocrTranslateSessionRef.current += 1;
-    if (!ocrTranslatingRef.current) return;
+    const truncatedSource = ocrTruncatedSourceRef.current;
+    ocrTruncatedSourceRef.current = null;
+    setOcrIncompleteNotice(false);
+    if (!ocrTranslatingRef.current) {
+      // 翻译已结束的截断译文同样不能留在文本框里：调用方可能是新一轮 OCR，
+      // 识别失败时会保留旧文本，此时应退回截断前的原文而不是半截译文
+      if (truncatedSource !== null) {
+        setOcrText(truncatedSource);
+        setOcrSelection("");
+      }
+      return;
+    }
     ocrTranslatingRef.current = false;
     setOcrTranslating(false);
     cancelOcrOptimize();
@@ -767,14 +784,19 @@ function ScreenshotTool() {
       setOcrTranslating(false);
       if (ocrAiError) {
         // 失败时恢复原文，避免流式翻译的残留片段留在文本框
+        ocrTruncatedSourceRef.current = null;
         setOcrText(ocrTextBeforeTranslateRef.current);
+        setOcrIncompleteNotice(false);
         showError(ocrAiError);
       } else if (ocrOptimizedText !== null) {
         setOcrText(ocrOptimizedText);
         setOcrSelection("");
+        // 截断/中断的结果只是半截译文：记住原文供下次重试使用，并持久提示
+        ocrTruncatedSourceRef.current = ocrAiTruncated ? ocrTextBeforeTranslateRef.current : null;
+        setOcrIncompleteNotice(ocrAiTruncated);
       }
     }
-  }, [ocrAiLoading, ocrOptimizedText, ocrAiError, showError]);
+  }, [ocrAiLoading, ocrOptimizedText, ocrAiTruncated, ocrAiError, showError]);
 
   // 读取已配置的搜索引擎，并跟随设置窗口的变更（与贴图 OCR 结果窗保持一致）
   useEffect(() => {
@@ -1749,6 +1771,8 @@ function ScreenshotTool() {
       }
       setOcrText(text);
       setOcrSelection("");
+      setOcrIncompleteNotice(false);
+      ocrTruncatedSourceRef.current = null;
       setOcrPanelPosition(initialOcrPanelPosition(selection));
       requestAnimationFrame(() => ocrTextRef.current?.focus());
     } catch (err) {
@@ -1796,8 +1820,12 @@ function ScreenshotTool() {
   };
 
   const translateOcrText = async () => {
+    // 上一次结果不完整时，重试必须基于原文，而不是被覆盖后的半截译文
+    const source = ocrTruncatedSourceRef.current ?? ocrText;
     // 翻译进行中再次点击 → 取消并恢复原文
     if (ocrTranslatingRef.current) {
+      ocrTruncatedSourceRef.current = null;
+      setOcrIncompleteNotice(false);
       ocrTranslatingRef.current = false;
       setOcrTranslating(false);
       cancelOcrOptimize();
@@ -1805,7 +1833,7 @@ function ScreenshotTool() {
       setOcrSelection("");
       return;
     }
-    if (ocrAiLoading || !ocrText?.trim()) return;
+    if (ocrAiLoading || !source?.trim()) return;
     const session = ocrTranslateSessionRef.current;
     const config = await checkAiConfig();
     // 等待配置查询期间面板被关闭 / 重新识别：这次翻译已经作废，不能再发起请求
@@ -1814,12 +1842,15 @@ function ScreenshotTool() {
       showError("请先配置 AI 再进行翻译");
       return;
     }
-    ocrTextBeforeTranslateRef.current = ocrText;
+    // 配置校验通过、真正发起新请求时，才清掉上一次的不完整标记
+    ocrTruncatedSourceRef.current = null;
+    setOcrIncompleteNotice(false);
+    ocrTextBeforeTranslateRef.current = source;
     ocrTranslatingRef.current = true;
     setOcrTranslating(true);
     setOcrSelection("");
     // 结束/取消/报错由上面的完成 effect 统一落定，这里无需处理
-    await optimizeOcrText(ocrText, TRANSLATE_MODE).catch(() => {});
+    await optimizeOcrText(source, TRANSLATE_MODE).catch(() => {});
   };
 
   const startOcrPanelDrag = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -2100,12 +2131,21 @@ function ScreenshotTool() {
                   <Icon name="X" size={16} />
                 </button>
               </div>
+              {ocrIncompleteNotice && (
+                <div className="ss-ocr-result-notice" role="alert">
+                  结果可能不完整（内容过长被截断或连接中断）；可在设置 → AI
+                  配置中调大「输出上限」后重试。
+                </div>
+              )}
               <textarea
                 ref={ocrTextRef}
                 className="ss-ocr-result-text"
                 value={ocrText}
                 onChange={(event) => {
                   if (ocrTranslatingRef.current) return;
+                  // 用户手动编辑后以编辑内容为准，不再回退到上一次翻译的原文
+                  ocrTruncatedSourceRef.current = null;
+                  setOcrIncompleteNotice(false);
                   setOcrText(event.target.value);
                   setOcrSelection("");
                 }}
